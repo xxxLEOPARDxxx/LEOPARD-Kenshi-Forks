@@ -86,6 +86,10 @@ This repository contains the corresponding source code for the distributed plugi
 
 **Русский:** Откройте основной инвентарь нужного персонажа игрока и нажмите **Insert** для сбора ближайшей добычи по правилам. **Alt+Insert** однократно раскладывает ненадетые вещи по подходящим хранилищам игрока. Для обоих действий используется радиус сбора (по умолчанию 20 м); удержание раскладки блокирует сбор. Действует персонаж, чей основной инвентарь обработал нажатие, а не весь выделенный отряд. Настройки → MCM → **Better Looting**: клавиши, радиус, цена, категории, предпочтение рюкзака и пять слотов своих пресетов. MCM необязателен; настройки хранятся в `BetterLooting.ini` рядом с DLL. На чистой установке прежние значения по умолчанию: Insert, 20 м, цена от 500 и от 300 за кг. Личные настройки сохраняются. Требуется RE_Kenshi; вторую DLL BetterLooting одновременно не включать.
 
+**Enable Better Looting** starts on and can be switched off immediately in MCM. Pending loot collection, deposit and loot protection stop. Pickup orders already accepted by the game continue. Backspace during key assignment clears either binding. Without MCM, set `Enabled=0`, `ActivationKey=NONE` or `DepositKey=NONE` in `[Behavior]` as needed.
+
+**Включить Better Looting** установлено по умолчанию. Выключение в MCM сразу останавливает сбор, раскладку и защиту добычи. Уже выданные игре приказы на подбор продолжаются. Backspace при назначении клавиши снимает привязку сбора или раскладки. Без MCM нужное действие можно отключить в разделе `[Behavior]` ключами `Enabled=0`, `ActivationKey=NONE` и `DepositKey=NONE`.
+
 ## Credits and origin / Авторство и происхождение
 
 ### Presets / Пресеты

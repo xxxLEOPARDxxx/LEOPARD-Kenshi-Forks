@@ -27,6 +27,7 @@
 // fault, failed) идут в журнал всегда, остальное - только при [Debug] Log=1
 // в BetterLooting.ini (или «Подробный журнал» в MCM).
 static bool g_betterLootingDebugLog = false;
+static bool g_betterLootingEnabled = true;
 
 static bool BlIsProblem(const char* message)
 {
@@ -1313,6 +1314,9 @@ static bool InventoryGetExcessLoot_hook(
     bool justAsking
 )
 {
+    if (!g_betterLootingEnabled)
+        return g_origInventoryGetExcessLoot(self, me, out, justAsking);
+
     Character* character =
         me.getCharacter();
 
@@ -3998,6 +4002,9 @@ static bool LoadBetterLootingRules()
     // исполняемого файла (exe - загрузчик RE_Kenshi, совпадало случайно).
     configPath = BetterLootingIniPath();
 
+    g_betterLootingEnabled =
+        GetPrivateProfileIntA("Behavior", "Enabled", 1, configPath.c_str()) != 0;
+
     g_betterLootingDebugLog =
         GetPrivateProfileIntA(
             "Debug",
@@ -4158,13 +4165,15 @@ static bool LoadBetterLootingRules()
             configPath.c_str()
         ) != 0;
 
-    g_betterLootingRules.activationVirtualKey =
+    const int legacyActivationKey =
         GetPrivateProfileIntA(
             "Behavior",
             "ActivationVirtualKey",
-            45,
+            VK_INSERT,
             configPath.c_str()
         );
+    g_betterLootingRules.activationVirtualKey =
+        legacyActivationKey >= 1 && legacyActivationKey <= 255 ? legacyActivationKey : VK_INSERT;
 
     // Клавиша по имени (ActivationKey) - её назначают в MCM нажатием
     // (07.10.2026: выпадающий список MCM в игре выбор не отдавал). Есть -
@@ -4176,7 +4185,7 @@ static bool LoadBetterLootingRules()
         if (keyName[0] != 0)
         {
             const HoldKey::Key named = HoldKey::Parse(keyName);
-            if (named.vk != 0)
+            if (named.vk != 0 || _stricmp(keyName, "NONE") == 0)
                 g_betterLootingRules.activationVirtualKey = named.vk;
         }
     }
@@ -4188,14 +4197,6 @@ static bool LoadBetterLootingRules()
         g_depositKey = HoldKey::Parse(keyName);
         g_depositByRules =
             GetPrivateProfileIntA("Behavior", "DepositByRules", 0, configPath.c_str()) != 0;
-    }
-
-    if (
-        g_betterLootingRules.activationVirtualKey < 1 ||
-        g_betterLootingRules.activationVirtualKey > 255
-    )
-    {
-        g_betterLootingRules.activationVirtualKey = 45;
     }
 
     char lootRadiusBuffer[64] = { 0 };
@@ -7589,13 +7590,24 @@ static void RunBetterLootingStoreAll(
 static bool g_smartLootInsertConsumed = false;
 static bool g_depositKeyWasDown = false;
 
+static bool IsBetterLootingActivationDown()
+{
+    const int key = g_betterLootingRules.activationVirtualKey;
+    return key != 0 && (GetAsyncKeyState(key) & 0x8000) != 0;
+}
+
+static bool IsBetterLootingDepositDown()
+{
+    return g_depositKey.vk != 0 && HoldKey::Held(g_depositKey);
+}
+
 
 static void InventoryGUIUpdate_hook(
     InventoryGUI* self
 )
 {
     static bool processing = false;
-    if (processing)
+    if (!g_betterLootingEnabled || processing)
     {
         g_origInventoryGUIUpdate(self);
         return;
@@ -7615,17 +7627,17 @@ static void InventoryGUIUpdate_hook(
     g_origInventoryGUIUpdate(self);
 
     // The native update may close or replace this inventory.
+    if (lifecycleRevision != g_inventoryLifecycleRevision)
+        return;
+
     Character* liveOwner = owner.getCharacter();
-    if (lifecycleRevision != g_inventoryLifecycleRevision ||
-        !rootWindow || !liveOwner || !gui ||
+    if (!rootWindow || !liveOwner || !gui ||
         gui->getInventoryWindow(owner) != self || !self->isVisible())
         return;
 
     // Клавиша «разложить»: одно срабатывание на нажатие. Пока она зажата,
     // клавиша сбора (у ALT+INSERT это тот же Insert) не срабатывает.
-    const bool depositDown =
-        g_depositKey.vk != 0 &&
-        HoldKey::Held(g_depositKey);
+    const bool depositDown = IsBetterLootingDepositDown();
 
     if (depositDown && !g_depositKeyWasDown)
     {
@@ -7708,12 +7720,7 @@ static void InventoryGUIUpdate_hook(
     }
 
 
-    const bool activationDown =
-        (
-            GetAsyncKeyState(
-                g_betterLootingRules.activationVirtualKey
-            ) & 0x8000
-        ) != 0;
+    const bool activationDown = IsBetterLootingActivationDown();
 
 
     if (!activationDown)
@@ -7880,7 +7887,27 @@ static std::string BetterLootingIniPath()
 
 static void __cdecl McmReload()
 {
-    LoadBetterLootingRules();
+    const bool wasEnabled = g_betterLootingEnabled;
+    if (LoadBetterLootingRules() && wasEnabled != g_betterLootingEnabled)
+    {
+        ++g_inventoryLifecycleRevision;
+        if (g_betterLootingEnabled)
+        {
+            // A key already held while enabling the mod is not a new press.
+            g_smartLootInsertConsumed = IsBetterLootingActivationDown();
+            g_depositKeyWasDown = IsBetterLootingDepositDown();
+        }
+        else
+        {
+            InterlockedExchange(&g_storeAllRequested, 0);
+            if (g_radialLootActive)
+                FinishBetterLootingRadiusRun();
+
+            // Native inventory changes while disabled can invalidate loot credits.
+            g_betterLootingProtectedLoot.clear();
+            g_betterLootingLootOrigins.clear();
+        }
+    }
     BetterLootingPresetPanel::UpdateStatus();
 }
 
@@ -7894,6 +7921,9 @@ extern "C" __declspec(dllexport) void MCM_Describe(MCM_Api* api)
     BetterLootingPresetPanel::Register(api, ini, &McmReload);
 
     api->section(api, Tr("Looting"));
+    api->toggle(api, "Behavior", "Enabled", Tr("Enable Better Looting"),
+                Tr("Turn off to stop collecting, depositing and protecting loot. Existing pickup orders continue."),
+                1, 0);
     api->hotkey(api, "Behavior", "ActivationKey", Tr("Looting key"),
                 Tr("Key that collects loot around the selected character. Click and press a key."),
                 "INSERT", 0);

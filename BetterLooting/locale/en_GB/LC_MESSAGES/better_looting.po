@@ -85,6 +85,12 @@ msgstr "Loot radius (m)"
 msgid "Looting"
 msgstr "Looting"
 
+msgid "Enable Better Looting"
+msgstr "Enable Better Looting"
+
+msgid "Turn off to stop collecting, depositing and protecting loot. Existing pickup orders continue."
+msgstr "Turn off to stop collecting, depositing and protecting loot. Existing pickup orders continue."
+
 msgid "Looting key"
 msgstr "Looting key"
 

@@ -85,6 +85,12 @@ msgstr "Радиус сбора (м)"
 msgid "Looting"
 msgstr "Сбор"
 
+msgid "Enable Better Looting"
+msgstr "Включить Better Looting"
+
+msgid "Turn off to stop collecting, depositing and protecting loot. Existing pickup orders continue."
+msgstr "Отключает сбор, раскладку и защиту добычи. Уже выданные приказы на подбор выполняются дальше."
+
 msgid "Looting key"
 msgstr "Клавиша сбора"
 

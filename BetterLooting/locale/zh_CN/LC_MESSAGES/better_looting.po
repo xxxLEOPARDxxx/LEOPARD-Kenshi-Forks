@@ -85,6 +85,12 @@ msgstr "拾取半径（米）"
 msgid "Looting"
 msgstr "拾取"
 
+msgid "Enable Better Looting"
+msgstr "启用 Better Looting"
+
+msgid "Turn off to stop collecting, depositing and protecting loot. Existing pickup orders continue."
+msgstr "关闭后将停止收集、存放和保护战利品。已发出的拾取指令会继续执行。"
+
 msgid "Looting key"
 msgstr "拾取按键"
 

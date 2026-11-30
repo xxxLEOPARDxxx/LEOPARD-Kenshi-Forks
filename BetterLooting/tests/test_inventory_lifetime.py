@@ -86,10 +86,11 @@ Building* hand::getBuilding() const {
         ? static_cast<Building*>(object) : NULL;
 }
 struct InventoryGUI {
-    Character* actor; Inventory* inventory; bool visible;
-    InventoryGUI(Character* value, Inventory* inv) : actor(value), inventory(inv), visible(true) {}
+    Character* actor; Inventory* inventory; bool visible; Inventory* ownerInventory; int callbackReads;
+    InventoryGUI(Character* value, Inventory* inv)
+        : actor(value), inventory(inv), visible(true), ownerInventory(NULL), callbackReads(0) {}
     bool isVisible() { return visible; }
-    Character* getCallbackCharacter() { return actor; }
+    Character* getCallbackCharacter() { ++callbackReads; return actor; }
     Inventory* getInventory() { return inventory; }
 };
 struct GUI {
@@ -100,8 +101,12 @@ struct GUI {
     }
 } nativeGui;
 GUI* gui = &nativeGui;
-struct Rules { bool preferBackpack; float lootRadius; Rules() : preferBackpack(true), lootRadius(100) {} } g_betterLootingRules;
+struct Rules {
+    bool preferBackpack; float lootRadius; int activationVirtualKey;
+    Rules() : preferBackpack(true), lootRadius(100), activationVirtualKey('L') {}
+} g_betterLootingRules;
 bool g_betterLootingDebugLog = false;
+bool g_betterLootingEnabled = true;
 static Ogre::Vector3 GetBetterLootingObjectWorldPosition(RootObject* object,itemType) { return object->getPosition(); }
 void BlTrace(const char*) {}
 """
@@ -132,6 +137,49 @@ code += "\n" + function("IsBetterLootingInsideConfiguredRadius")
 code += "\n" + function("FinishBetterLootingRadiusRun")
 code += "\n" + function("CancelBetterLootingForWindow")
 code += "\n" + function("ProcessBetterLootingRadiusRun")
+code += r"""
+static bool g_smartLootInsertConsumed = false;
+static bool g_depositKeyWasDown = false;
+static bool g_storeAllRunning = false;
+typedef int LONG;
+static int g_storeAllRequested = 0;
+static unsigned g_storeAllRequestedAt = 0;
+static bool keysDown[256] = {};
+static int keyReads = 0;
+static int nativeUpdates = 0;
+static int depositRuns = 0;
+static int groundRuns = 0;
+static int radialStarts = 0;
+static bool nextEnabled = true;
+static std::vector<int> g_betterLootingProtectedLoot;
+static std::vector<int> g_betterLootingLootOrigins;
+static bool LoadBetterLootingRules() { g_betterLootingEnabled = nextEnabled; return true; }
+namespace BetterLootingPresetPanel { void UpdateStatus() {} }
+static unsigned GetTickCount() { return 2000; }
+static int GetAsyncKeyState(int key) { ++keyReads; return keysDown[key] ? 0x8000 : 0; }
+static int InterlockedExchange(int* slot, int value) {
+    const int old = *slot; *slot = value; return old;
+}
+static int InterlockedCompareExchange(int* slot, int value, int expected) {
+    return *slot == expected ? InterlockedExchange(slot, value) : *slot;
+}
+namespace HoldKey {
+    struct Key { int vk; };
+    static bool Held(const Key& key) { return GetAsyncKeyState(key.vk) != 0; }
+}
+static HoldKey::Key g_depositKey = { 'D' };
+static void g_origInventoryGUIUpdate(InventoryGUI*) { ++nativeUpdates; }
+static void RunBetterLootingStoreAll(InventoryGUI*) { ++depositRuns; }
+static Character* GetBetterLootingRadiusCenter(InventoryGUI* window) { return window->actor; }
+static void QueueBetterLootingGroundPickups(Character*) { ++groundRuns; }
+static bool StartBetterLootingRadiusRun(InventoryGUI*, Character*) { ++radialStarts; return true; }
+"""
+for name in ("IsBetterLootingActivationDown", "IsBetterLootingDepositDown"):
+    if "static bool " + name in source:
+        code += "\n" + function(name)
+code += "\n" + function("BetterLootingRequestStoreAll")
+code += "\n" + function("InventoryGUIUpdate_hook")
+code += "\n" + function("McmReload")
 code += r"""
 static void Arm(Character& actor, InventoryGUI& window, RootObject& victim) {
     g_radialLootQueue.clear();
@@ -222,6 +270,39 @@ int main() {
 
     Building chest; chest.inventory = &loot;
     Arm(actor, window, chest); ProcessBetterLootingRadiusRun(&window); CHECK(transfers == 1);
+
+    Arm(actor, window, corpse);
+    g_storeAllRequested = 1;
+    keysDown['L'] = keysDown['D'] = true;
+    nextEnabled = false;
+    McmReload();
+    CHECK(!g_radialLootActive && g_radialLootQueue.empty() && g_radialLootOwner.getCharacter() == NULL);
+    CHECK(g_storeAllRequested == 0);
+    const int callbacksBefore = window.callbackReads;
+    InventoryGUIUpdate_hook(&window);
+    CHECK(nativeUpdates == 1 && window.callbackReads == callbacksBefore && keyReads == 0);
+    CHECK(depositRuns == 0 && groundRuns == 0 && radialStarts == 0 && transfers == 0);
+
+    nextEnabled = true;
+    McmReload();
+    InventoryGUIUpdate_hook(&window);
+    CHECK(nativeUpdates == 2 && depositRuns == 0 && groundRuns == 0 && radialStarts == 0);
+    keysDown['L'] = keysDown['D'] = false;
+    InventoryGUIUpdate_hook(&window);
+    keysDown['D'] = true;
+    InventoryGUIUpdate_hook(&window);
+    CHECK(depositRuns == 1 && groundRuns == 0 && radialStarts == 0);
+    keysDown['D'] = false;
+    InventoryGUIUpdate_hook(&window);
+    keysDown['L'] = true;
+    InventoryGUIUpdate_hook(&window);
+    CHECK(depositRuns == 1 && groundRuns == 1 && radialStarts == 1);
+
+    g_betterLootingRules.activationVirtualKey = 0;
+    keysDown[0] = true;
+    const int readsBefore = keyReads;
+    InventoryGUIUpdate_hook(&window);
+    CHECK(keyReads == readsBefore + 1 && groundRuns == 1 && radialStarts == 1);
     puts("PASS: production destination/queue/lifecycle functions; backpack preference, replacement/removal, wrong actor, unloaded/reused/revived/out-of-range targets, close/reopen, unload and building targets");
     return 0;
 }
