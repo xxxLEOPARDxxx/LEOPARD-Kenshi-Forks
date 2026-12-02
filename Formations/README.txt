@@ -1,18 +1,18 @@
 Formations — строй отрядов как в Bannerlord
 
-ОБНОВЛЕНИЕ ПОСТРОЕНИЙ / FORMATION FIXES
+Release 5 / Выпуск 5
 
-Приказы, предпросмотр и завершение марша используют выбранный этаж.
-Точки за краем перекрытия пропускаются. Если лидер остановился до цели,
-плагин не выдаёт новый приказ построиться там, где он застрял.
-Военный и караванный строй во вкладке ИИ соответствуют своим подписям.
-Назначения в MCM и существующие Formations.save сохраняют совместимость.
+English
 
-Orders, previews and the final march formation use the selected floor.
-Slots beyond the floor edge are skipped. A stalled leader no longer
-triggers a formation at the point where they got stuck. Military and
-Caravan in the AI tab use their matching layouts. MCM choices and existing
-Formations.save files stay compatible.
+- Form up and finish marches on the selected floor. Slots beyond that floor are skipped, and a stopped leader no longer triggers a final formation before reaching the destination.
+- Military and Caravan in the AI tab now select the layouts shown by their labels. Existing saves and per-squad choices remain compatible.
+- Reduced repeated work while previewing formations and when medics have no active rally task. Improved cleanup of preview markers when the interface or world reloads.
+
+Русский
+
+- Отряд строится и завершает марш на выбранном этаже. Точки за краем этого этажа пропускаются. Если ведущий остановился раньше цели, отряд не перестраивается на месте остановки.
+- Военный и караванный строй во вкладке ИИ теперь соответствуют своим подписям. Существующие сохранения и настройки строя отдельных отрядов совместимы.
+- Снижена нагрузка при предпросмотре строя и простое медиков без активной задачи сбора. Улучшена очистка меток предпросмотра при перезагрузке интерфейса или мира.
 
 Floor sampling during a drag is limited to 20 Hz. A stationary preview
 reuses its slot heights and only updates changed widgets. March and rescue
@@ -36,7 +36,7 @@ save-path cleanup is enabled only on a verified game binary.
 КАК ПОЛЬЗОВАТЬСЯ
 
 Выделите бойцов, зажмите модификатор (по умолчанию ALT) и протяните
-правой кнопкой мыши по земле — отряд встанет вдоль линии в текущей
+правой кнопкой мыши по поверхности — отряд встанет вдоль линии в текущей
 фигуре. Модификатор + 1…4 — фигура (линия, круг, прямоугольник, клин),
 + 5 — плотный/свободный строй, + X — отступление, + V — точка сбора.
 При удержании модификатора список клавиш примыкает сверху к выдвижной

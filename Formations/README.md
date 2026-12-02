@@ -26,6 +26,20 @@ folder is that source unchanged.
 - Hold the modifier to see formation shortcuts attached above the retractable
   character panel. The readout uses the active HUD theme and follows the panel.
 
+## Release 5 / Выпуск 5
+
+English
+
+- Form up and finish marches on the selected floor. Slots beyond that floor are skipped, and a stopped leader no longer triggers a final formation before reaching the destination.
+- Military and Caravan in the AI tab now select the layouts shown by their labels. Existing saves and per-squad choices remain compatible.
+- Reduced repeated work while previewing formations and when medics have no active rally task. Improved cleanup of preview markers when the interface or world reloads.
+
+Русский
+
+- Отряд строится и завершает марш на выбранном этаже. Точки за краем этого этажа пропускаются. Если ведущий остановился раньше цели, отряд не перестраивается на месте остановки.
+- Военный и караванный строй во вкладке ИИ теперь соответствуют своим подписям. Существующие сохранения и настройки строя отдельных отрядов совместимы.
+- Снижена нагрузка при предпросмотре строя и простое медиков без активной задачи сбора. Улучшена очистка меток предпросмотра при перезагрузке интерфейса или мира.
+
 ## Version 2
 
 - Fixed language selection for Steam Workshop installations. The MCM page and
@@ -42,12 +56,19 @@ Validation: five checks compile the production language reader against local,
 Workshop, nested executable and missing-settings fixtures. No frame-loop work,
 world pointers or persistent file handles are added.
 
-## Build
+## Source and build
 
-`D:\DEV\Kenshi\build_formations.ps1` (MSVC 2022, `/utf-8`). KenshiLib is not linked - everything is
-reached through `GetProcAddress`. Shared headers (`ModConfigMenu.h`, `HoldKey.h`) are in
-[LEOPARD-Kenshi-Plugins](https://github.com/xxxLEOPARDxxx/LEOPARD-Kenshi-Plugins) (`shared/`); the
-per-squad page needs Mod Config Menu with API v6.
+- [Formations v5 source](https://github.com/xxxLEOPARDxxx/LEOPARD-Kenshi-Forks/tree/57b576411b2186bcd62dc0df8fc7f8d1e99a00cd/Formations)
+- [Shared headers](https://github.com/xxxLEOPARDxxx/LEOPARD-Kenshi-Plugins/tree/fcdacfa704a16b38d370407311e72fbcaa80a2e1/shared)
+
+Build from the Formations source directory in an x64 MSVC 2022 developer prompt.
+Point the include path at the shared headers linked above.
+
+```bat
+cl /nologo /LD /O2 /MT /EHa /utf-8 /std:c++17 /D_CRT_SECURE_NO_WARNINGS /I"path\to\shared" Formations.cpp /Fe:Formations.dll /link kernel32.lib user32.lib
+```
+
+The per-squad page needs Mod Config Menu with API v6.
 
 ## Release 3 / Выпуск 3
 
