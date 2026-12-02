@@ -95,12 +95,12 @@ static float CeilingOf(void* ch, float* runStat)
 }
 
 // the game's own click order for one character to a point (the shape's door)
-static bool GroundOrder(void* ch, const Vec3* pos)
+static bool GroundOrder(void* ch, const Vec3* pos, void* building = nullptr)
 {
     __try
     {
-        if (CH_playerMoveOrderDefault) CH_playerMoveOrderDefault(ch, 0, 0, pos);
-        else if (CH_addJob) CH_addJob(ch, TASK_MOVE_CUS_ORDERED, 0, false, false, pos);
+        if (CH_playerMoveOrderDefault) CH_playerMoveOrderDefault(ch, building, 0, pos);
+        else if (!building && CH_addJob) CH_addJob(ch, TASK_MOVE_CUS_ORDERED, 0, false, false, pos);
         else return false;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -110,7 +110,7 @@ static bool GroundOrder(void* ch, const Vec3* pos)
 #include "Advance.h"
 #include "Retreat.h"
 
-static void OrderlyMove(const Vec3& to)
+static void OrderlyMove(const SurfacePoint& target)
 {
     int n = ReadSelection();
     if (n == 0) { Log("move: nothing selected"); return; }
@@ -131,10 +131,13 @@ static void OrderlyMove(const Vec3& to)
     if (lead < 0) { for (int i = 0; i < n && lead < 0; i++) if (able[i]) lead = i; }   // ceilings unreadable: the first able one leads
     if (lead < 0) { Log("move: nobody able to move"); return; }
     void* leader = g_members[lead];
-    if (!GroundOrder(leader, &to)) { ErrorLog("move: the leader's order faulted"); return; }
+    SurfaceHit destination;
+    if (!ProjectSlot(target, target.point, destination)) return;
+    const Vec3& to = destination.surface.point;
+    if (!GroundOrder(leader, &to, destination.building)) { ErrorLog("move: the leader's order failed"); return; }
     if (g_set.advance)
     {
-        int k = AdvanceStart(leader, to, able, n);
+        int k = AdvanceStart(leader, destination.surface, able, n);
         Log("move: the slowest leads - #%d (ceiling %.2f) to %.0f, %.0f; %d advance behind him in a %s", lead, slow < 1e29f ? slow : -1.0f, to.x, to.z, k, SHAPE_NAMES[g_set.shape]);
         return;
     }
@@ -148,7 +151,8 @@ static void OrderlyMove(const Vec3& to)
         {
             if (CH_addOrder) CH_addOrder(g_members[i], 0, g_set.followTask, leader, false, true, &lp);   // the follow ORDER on the leader (persistent, unlike a job)
             else if (CH_playerMoveOrderDefault) CH_playerMoveOrderDefault(g_members[i], 0, leader, &lp);
-            else CH_addJob(g_members[i], TASK_MOVE_CUS_ORDERED, 0, false, false, &to);
+            else if (!destination.building) CH_addJob(g_members[i], TASK_MOVE_CUS_ORDERED, 0, false, false, &to);
+            else continue;
             followers++;
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("move: a follow order faulted (slot %d)", i); }

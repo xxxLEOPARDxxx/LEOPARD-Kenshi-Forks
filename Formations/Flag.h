@@ -8,33 +8,20 @@
 // could be exchanged for a real world item"). While the banner stands, the
 // overlay stays hidden; if the banner cannot be made this boot, the overlay
 // serves as before.
-static void* g_flagPole = 0; static void* g_flagPennant = 0;
+static OverlayWidget g_flagPole = {}, g_flagPennant = {};
 static bool  g_flagDead = false, g_flagShown = false;
 
-static void* FlagMake(const char* name, int w, int h, const MgColour& c)
+static void FlagUnlink(void* widget)
 {
-    if (g_flagDead || !MG_getGui || !MG_guiCreate) return 0;
-    EngineString type, skin, layer, nm;
-    if (!StrMakeInline(type, "Widget") || !StrMakeInline(skin, "WhiteSkin") || !StrMakeInline(layer, "Back") || !StrMakeInline(nm, name)) { g_flagDead = true; return 0; }
-    void* wd = 0;
-    __try
-    {
-        void* gui = MG_getGui(); if (!PtrOk(gui)) { g_flagDead = true; return 0; }
-        wd = MG_guiCreate(gui, &type, &skin, -100, -100, w, h, ALIGN_DEFAULT, &layer, &nm);
-        if (!wd) { g_flagDead = true; ErrorLog("flag: createWidgetT returned null"); return 0; }
-        if (MG_setColour) MG_setColour(wd, &c);
-        if (MG_setAlpha) MG_setAlpha(wd, 0.95f);
-        MG_setVisible(wd, false);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_flagDead = true; ErrorLog("flag: widget creation faulted"); return 0; }
-    return wd;
+    if (widget == g_flagPole.widget) g_flagPole = {};
+    if (widget == g_flagPennant.widget) g_flagPennant = {};
 }
 
 static void FlagHide()
 {
     if (!g_flagShown) return;
-    __try { if (g_flagPole) MG_setVisible(g_flagPole, false); if (g_flagPennant) MG_setVisible(g_flagPennant, false); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    __try { ShowOverlay(g_flagPole, false); ShowOverlay(g_flagPennant, false); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { DiscardOverlay(g_flagPole); DiscardOverlay(g_flagPennant); }
     g_flagShown = false;
 }
 
@@ -105,16 +92,26 @@ static void BannerResolve(HMODULE ogre)
     LogAvailability(ok, "Rally marker", "an Ogre scene or material export is missing; using the overlay flag");
 }
 
+static void ReleaseBannerObjects(void* sm, void* node, void* const* entities)
+{
+    if (!sm) return;
+    for (int i = 0; i < BANNER_MESH_COUNT; i++)
+    {
+        __try { if (entities[i] && SM_destroyEntity) SM_destroyEntity(sm, entities[i]); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_bannerDead = true; ErrorLog("banner: releasing entity failed"); }
+    }
+    __try { if (node && SM_destroySceneNode) SM_destroySceneNode(sm, node); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_bannerDead = true; ErrorLog("banner: releasing scene node failed"); }
+}
+
 static void BannerDestroy()
 {
-    if (!g_bannerNode && !g_bannerEnt[0] && !g_bannerEnt[1]) return;
-    __try
-    {
-        for (int i = 0; i < 2; i++) if (g_bannerEnt[i] && g_bannerSm && SM_destroyEntity) SM_destroyEntity(g_bannerSm, g_bannerEnt[i]);
-        if (g_bannerNode && g_bannerSm && SM_destroySceneNode) SM_destroySceneNode(g_bannerSm, g_bannerNode);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_bannerDead = true; ErrorLog("banner: taking it down faulted - the banner is disarmed for this boot"); }
-    g_bannerNode = 0; g_bannerEnt[0] = g_bannerEnt[1] = 0;
+    void* sm = g_bannerSm;
+    void* node = g_bannerNode;
+    void* entities[2] = {g_bannerEnt[0], g_bannerEnt[1]};
+    g_bannerVisible = false;
+    g_bannerSm = g_bannerNode = g_bannerEnt[0] = g_bannerEnt[1] = nullptr;
+    ReleaseBannerObjects(sm, node, entities);
 }
 
 static void* BannerEntity(void* sm, const char* meshName, const EngineString* group)
@@ -158,11 +155,12 @@ static bool BannerShow(const Vec3& at)
             void* e = BannerEntity(sm, BANNER_MESHES[i], &group);
             if (!e) continue;
             if (!haveAabb && MO_getLocalAabb) { __try { MO_getLocalAabb(e, aabb); haveAabb = true; } __except (EXCEPTION_EXECUTE_HANDLER) { haveAabb = false; } }
-            SN_attachObject(node, e); ents[made++] = e;
+            ents[made++] = e;
+            SN_attachObject(node, e);
         }
         if (made == 0)
         {
-            if (SM_destroySceneNode) SM_destroySceneNode(sm, node);
+            ReleaseBannerObjects(sm, node, ents);
             g_bannerDead = true; ErrorLog("marker: the mesh could not be made - DISARMED for this boot; the overlay flag serves while ALT is held");
             return false;
         }
@@ -180,7 +178,13 @@ static bool BannerShow(const Vec3& at)
         ND_setPosition3(node, p.x, p.y + lift, p.z);
         SN_setVisible(node, false, true);                     // invisible until the modifier is held (RallyFlagUpdate)
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_bannerDead = true; g_bannerNode = 0; ErrorLog("marker: placing it faulted - DISARMED for this boot; the overlay flag serves"); return false; }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ReleaseBannerObjects(sm, node, ents);
+        g_bannerDead = true;
+        ErrorLog("marker: placement failed; using the overlay flag");
+        return false;
+    }
     g_bannerSm = sm; g_bannerNode = node; g_bannerEnt[0] = ents[0]; g_bannerEnt[1] = ents[1]; g_bannerVisible = false;
     if (haveAabb) Log("marker: %s at %.0f, %.0f, %.0f, scale %.2f, lifted %.1f so its box stands on the surface - the mesh's own box: centre %.1f, %.1f, %.1f, half-size %.1f, %.1f, %.1f (so %.0f units tall as placed)", BANNER_MESHES[0], p.x, p.y, p.z, scale, (aabb[4] - aabb[1]) * scale, aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5], aabb[4] * 2.0f * scale);
     else Log("marker: %s at %.0f, %.0f, %.0f, scale %.2f (its box unread)", BANNER_MESHES[0], p.x, p.y, p.z, scale);
@@ -191,7 +195,7 @@ static void BannerSetVisible(bool on)
 {
     if (!g_bannerNode || g_bannerVisible == on) return;
     __try { SN_setVisible(g_bannerNode, on, true); g_bannerVisible = on; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_bannerDead = true; g_bannerNode = 0; ErrorLog("marker: showing/hiding it faulted - DISARMED for this boot"); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { BannerDestroy(); g_bannerDead = true; ErrorLog("marker: visibility update failed"); }
 }
 
 static void RallyFlagUpdate(bool show)
@@ -199,34 +203,31 @@ static void RallyFlagUpdate(bool show)
     if (g_bannerNode) { BannerSetVisible(show && g_haveRally); FlagHide(); return; }   // the marker in the world, shown only while the modifier is held; the overlay is not needed
     if (g_flagDead) return;
     if (!show || !g_haveRally) { FlagHide(); return; }
-    if (!g_flagPole)
+    if (!g_flagPole.widget || !g_flagPennant.widget)
     {
         MgColour pole = { 0.95f, 0.95f, 0.95f, 1.0f }, pennant = { 1.0f, 0.55f, 0.10f, 1.0f };
-        g_flagPole = FlagMake("OK_FlagPole", 3, 30, pole);
-        g_flagPennant = FlagMake("OK_FlagTop", 16, 10, pennant);
-        if (!g_flagPole || !g_flagPennant) return;
+        if (!MakeOverlay(g_flagPole, "OK_FlagPole", 3, 30, pole, 0.95f) ||
+            !MakeOverlay(g_flagPennant, "OK_FlagTop", 16, 10, pennant, 0.95f)) { FlagHide(); return; }
     }
     void* cam = MainCamera(); if (!cam) { FlagHide(); return; }
     HWND hw = GetForegroundWindow(); RECT rc;
-    if (!hw || !GetClientRect(hw, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+    if (!hw || !GetClientRect(hw, &rc) || rc.right <= 0 || rc.bottom <= 0) { FlagHide(); return; }
     Vec3 shift; if (!GhostShift(cam, shift)) { FlagHide(); return; }
     float V[16], P[16];
     __try
     {
         const float* pv = CAM_getViewMatrix(cam, true); const float* pp = FR_getProjectionMatrix(cam);
-        if (!CopyGuarded(V, pv, sizeof(V)) || !CopyGuarded(P, pp, sizeof(P))) return;
+        if (!CopyGuarded(V, pv, sizeof(V)) || !CopyGuarded(P, pp, sizeof(P))) { FlagHide(); return; }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
-    Vec3 p = g_rally;
-    if (UT_terrainHeight) { __try { p.y = UT_terrainHeight(p.x, p.z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
+    __except (EXCEPTION_EXECUTE_HANDLER) { FlagHide(); return; }
+    const Vec3& p = g_rally.point;
     int sx, sy;
     if (!ProjectToScreen(V, P, p, shift, rc.right, rc.bottom, sx, sy)) { FlagHide(); return; }
     __try
     {
-        MG_setPosition(g_flagPole, sx - 1, sy - 30);
-        MG_setPosition(g_flagPennant, sx + 2, sy - 30);
-        MG_setVisible(g_flagPole, true); MG_setVisible(g_flagPennant, true);
+        ShowOverlay(g_flagPole, true, sx - 1, sy - 30);
+        ShowOverlay(g_flagPennant, true, sx + 2, sy - 30);
         g_flagShown = true;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_flagDead = true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { DiscardOverlay(g_flagPole); DiscardOverlay(g_flagPennant); g_flagDead = true; g_flagShown = false; }
 }

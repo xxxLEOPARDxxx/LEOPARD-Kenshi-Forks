@@ -29,7 +29,7 @@
 // The same three steps serve the retreat's carriers, who join the roster for
 // that one job.
 static const int TASK_LIFT_PERSON = 68, TASK_PUT_DOWN = 69, TASK_JOB_MEDIC = 58;
-static Vec3  g_rally = { 0, 0, 0 }; static bool g_haveRally = false;
+static SurfacePoint g_rally = {}; static bool g_haveRally = false;
 // 1.4 (owner, 2026-09-09, the Workshop's ask "a way to hide or clear the rally point flag"; his rule: "no new keys for clearing just make
 // it the same controls and if the player clicks in the same spot as the first flag it clears it... a small radius"): ALT+V within
 // RALLY_CLEAR_RADIUS of the standing point CLEARS it - the medics' "already at the point" radius, so the two agree on what "at" means.
@@ -37,15 +37,27 @@ static const float RALLY_CLEAR_RADIUS = 25.0f;
 static void FlagHide(); static bool BannerShow(const Vec3& at); static void BannerDestroy();   // Flag.h, included at the end of this file
 static void* g_medic[SQUAD_MAX]; static int g_medics = 0;
 static void* g_medicJob[SQUAD_MAX];                        // the wounded this one is fetching (0 = free)
+static CharacterRef g_medicRef[SQUAD_MAX], g_medicJobRef[SQUAD_MAX];
 static int   g_medicPhase[SQUAD_MAX];                      // 0 free, 1 lift ordered, 2 carrying to the point, 3 put down
 static bool  g_medicTemp[SQUAD_MAX];                       // a retreat's carrier: on the roster only for this job
-static Vec3  g_medicTo[SQUAD_MAX];                         // where this job carries to
+static SurfacePoint g_medicTo[SQUAD_MAX];                  // destination, without a borrowed building pointer
 static unsigned long g_medicSince[SQUAD_MAX];
 static unsigned long g_medicTick = 0;
 // the delivered: a wounded put down at the point is not fetched again while he lies there (boot 14: lift-carry-drop-lift loop)
 static void* g_delivered[SQUAD_MAX]; static unsigned long g_deliveredAt[SQUAD_MAX]; static int g_deliveredN = 0;
 static bool Delivered(void* w, unsigned long now) { for (int i = 0; i < g_deliveredN; i++) if (g_delivered[i] == w) return now - g_deliveredAt[i] < 180000; return false; }
-static void MarkDelivered(void* w, unsigned long now) { for (int i = 0; i < g_deliveredN; i++) if (g_delivered[i] == w) { g_deliveredAt[i] = now; return; } if (g_deliveredN < SQUAD_MAX) { g_delivered[g_deliveredN] = w; g_deliveredAt[g_deliveredN] = now; g_deliveredN++; } }
+static void MarkDelivered(void* w, unsigned long now)
+{
+    int oldest = 0;
+    for (int i = 0; i < g_deliveredN; i++)
+    {
+        if (g_delivered[i] == w) { g_deliveredAt[i] = now; return; }
+        if (now - g_deliveredAt[i] > now - g_deliveredAt[oldest]) oldest = i;
+    }
+    const int slot = g_deliveredN < SQUAD_MAX ? g_deliveredN++ : oldest;
+    g_delivered[slot] = w;
+    g_deliveredAt[slot] = now;
+}
 typedef void* (*CH_getRecv_t)(void* ch);
 typedef bool  (*OR_hasTask_t)(void* recv, int task);
 typedef bool  (*CH_checkOrder_t)(void* ch, int task, void* obj);
@@ -76,26 +88,21 @@ static void ClearRally(const char* why)
 }
 static void SetRally()
 {
-    Vec3 p;
-    if (!CursorToGround(p)) { Log("rally: no ground under the cursor"); return; }
-    if (g_haveRally)
-    {   // the same key on the standing point clears it (owner, 1.4)
-        float dx = p.x - g_rally.x, dz = p.z - g_rally.z;
-        if (dx * dx + dz * dz <= RALLY_CLEAR_RADIUS * RALLY_CLEAR_RADIUS) { ClearRally("ALT+V on the flag"); return; }
-    }
-    // 1.4.1: the point is the SURFACE the cursor is on - a roof, a wall top, the ground - from the ghost building's own trace; the terrain
-    // march above is the fallback and the check on space (a hit far from the march's x,z is in the game's shifted space: the shift is added)
-    Vec3 s; const char* what = 0; const char* placed = "the terrain march";
-    if (CursorToSurface(s, DebugEnabled() ? &what : nullptr))
+    SurfacePoint target = {};
+    if (!CursorTarget(nullptr, target) &&
+        (HasCursorSurfaceApi() || !CursorToGround(target.point)))
     {
-        float dx = s.x - p.x, dz = s.z - p.z;
-        if (dx * dx + dz * dz > 500.0f * 500.0f) { s.x += g_lastShift.x; s.y += g_lastShift.y; s.z += g_lastShift.z; dx = s.x - p.x; dz = s.z - p.z; placed = "the game's trace, shifted into world space"; }
-        else placed = "the game's trace";
-        if (dx * dx + dz * dz <= 500.0f * 500.0f) p = s; else { placed = "the terrain march (the trace's point was nowhere near, even shifted)"; }
+        Log("rally: no walkable surface under the cursor");
+        return;
     }
-    g_rally = p; g_haveRally = true;
-    bool marker = BannerShow(p);
-    Log("rally: set at %.0f, %.0f, %.0f on %s (%s; %d hold the Medic job)%s", p.x, p.y, p.z, what ? what : "the ground", placed, g_medics, marker ? " - the marker stands there while ALT is held" : " - no marker (the overlay flag while ALT is held)");
+    if (g_haveRally && SameSurface(g_rally, target) &&
+        DistanceXZSquared(target.point, g_rally.point) <= RALLY_CLEAR_RADIUS * RALLY_CLEAR_RADIUS)
+    { ClearRally("ALT+V on the flag"); return; }
+    g_rally = target; g_haveRally = true;
+    const Vec3& p = target.point;
+    BannerShow(p);
+    if (target.floor == RoofFloor) Log("rally: set on a roof at %.0f, %.0f, %.0f", p.x, p.y, p.z);
+    else Log("rally: set at %.0f, %.0f, %.0f (floor %d)", p.x, p.y, p.z, target.floor);
 }
 
 // every player character, not only the selected ones
@@ -132,17 +139,33 @@ static bool Carried(void* wounded)
     __try { return CH_isBeingCarried(wounded); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 static int MedicIndex(void* ch) { for (int i = 0; i < g_medics; i++) if (g_medic[i] == ch) return i; return -1; }
-static void RosterDrop(int m) { g_medics--; g_medic[m] = g_medic[g_medics]; g_medicJob[m] = g_medicJob[g_medics]; g_medicPhase[m] = g_medicPhase[g_medics]; g_medicTemp[m] = g_medicTemp[g_medics]; g_medicTo[m] = g_medicTo[g_medics]; g_medicSince[m] = g_medicSince[g_medics]; }
+static void RosterDrop(int m)
+{
+    --g_medics;
+    g_medic[m] = g_medic[g_medics];
+    g_medicJob[m] = g_medicJob[g_medics];
+    g_medicRef[m] = g_medicRef[g_medics];
+    g_medicJobRef[m] = g_medicJobRef[g_medics];
+    g_medicPhase[m] = g_medicPhase[g_medics];
+    g_medicTemp[m] = g_medicTemp[g_medics];
+    g_medicTo[m] = g_medicTo[g_medics];
+    g_medicSince[m] = g_medicSince[g_medics];
+}
 static int RosterAdd(void* ch, bool temp)
 {
     if (g_medics >= SQUAD_MAX) return -1;
+    const CharacterRef ref = RememberCharacter(ch);
+    if (!ref.valid) return -1;
     int m = g_medics++; g_medic[m] = ch; g_medicJob[m] = 0; g_medicPhase[m] = 0; g_medicTemp[m] = temp; g_medicTo[m] = g_rally; g_medicSince[m] = 0;
+    g_medicRef[m] = ref;
     return m;
 }
 
 // the roster follows the game's Medic job: new holders join, lapsed ones leave; a retreat's carrier leaves when his job is done
 static void SyncMedics(void** all, int n)
 {
+    for (int m = g_medics - 1; m >= 0; --m)
+        if (ResolveCharacter(g_medicRef[m]) != g_medic[m]) RosterDrop(m);
     for (int i = 0; i < n; i++)
     {
         bool is = HasTask(all[i], OR_hasPermajob, TASK_JOB_MEDIC);
@@ -170,9 +193,11 @@ static void ReleaseHold(void* ch)
 }
 
 // step 1 for one carrier: the lift order on one wounded, to be carried to `to`
-static bool StartCarry(int m, void* wounded, const Vec3& wpos, const Vec3& to, const char* who)
+static bool StartCarry(int m, void* wounded, const Vec3& wpos, const SurfacePoint& to, const char* who)
 {
-    void* med = g_medic[m];
+    void* med = ResolveCharacter(g_medicRef[m]);
+    const CharacterRef casualty = RememberCharacter(wounded);
+    if (!med || !casualty.valid) return false;
     ReleaseHold(med);
     bool problem = false;
     if (CH_checkPlayerOrder) { __try { problem = CH_checkPlayerOrder(med, TASK_LIFT_PERSON, wounded); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
@@ -180,6 +205,7 @@ static bool StartCarry(int m, void* wounded, const Vec3& wpos, const Vec3& to, c
     const bool debug = DebugEnabled();
     const bool took = debug && HasTask(med, OR_hasPlayerOrder, TASK_LIFT_PERSON);
     g_medicJob[m] = wounded; g_medicPhase[m] = 1; g_medicTo[m] = to; g_medicSince[m] = GetTickCount();
+    g_medicJobRef[m] = casualty;
     if (debug) Log("%s %d: lift ordered%s%s", who, m, problem ? " - the game reports a problem" : "", took ? "" : " - NOT in his orders");
     return true;
 }
@@ -190,8 +216,9 @@ static void CarryTick(unsigned long now)
     for (int m = 0; m < g_medics; m++)
     {
         if (g_medicPhase[m] == 0) continue;
-        void* med = g_medic[m]; void* w = g_medicJob[m];
-        if (!PtrOk(med)) { g_medicPhase[m] = 0; g_medicJob[m] = 0; continue; }
+        void* med = ResolveCharacter(g_medicRef[m]);
+        void* w = ResolveCharacter(g_medicJobRef[m]);
+        if (!med || !w) { g_medicPhase[m] = 0; g_medicJob[m] = 0; continue; }
         const char* why = CharBusyWhy(med);
         if (why && strcmp(why, "under attack") != 0) { Log("medic %d: %s - his job is dropped", m, why); g_medicPhase[m] = 0; g_medicJob[m] = 0; continue; }
         if (g_medicPhase[m] == 1)
@@ -200,9 +227,15 @@ static void CarryTick(unsigned long now)
             bool lifted = Carried(w) || (!CH_isBeingCarried && now - g_medicSince[m] > 6000);
             if (lifted)
             {
-                GroundOrder(med, &g_medicTo[m]);                 // the move as a player ORDER: it outranks the Medic job
+                const SurfacePoint& to = g_medicTo[m];
+                SurfaceHit hit;
+                if (!ProjectSlot(to, to.point, hit) || !GroundOrder(med, &hit.surface.point, hit.building))
+                {
+                    if (now - g_medicSince[m] > 45000) { g_medicPhase[m] = 0; g_medicJob[m] = nullptr; }
+                    continue;
+                }
                 g_medicPhase[m] = 2; g_medicSince[m] = now;
-                Log("medic %d: lifted - carrying to %.0f, %.0f (a player order, ahead of the Medic job)", m, g_medicTo[m].x, g_medicTo[m].z);
+                Log("medic %d: lifted - carrying to %.0f, %.0f", m, to.point.x, to.point.z);
             }
             else if (now - g_medicSince[m] > 45000) { Log("medic %d: 45 s and no lift - giving up this one", m); g_medicPhase[m] = 0; g_medicJob[m] = 0; }
             continue;
@@ -210,10 +243,10 @@ static void CarryTick(unsigned long now)
         if (g_medicPhase[m] == 2)
         {
             Vec3 mp; if (!PosOf(med, mp)) continue;
-            float rx = mp.x - g_medicTo[m].x, rz = mp.z - g_medicTo[m].z;
-            if (rx * rx + rz * rz < 8.0f * 8.0f)
+            const Vec3& to = g_medicTo[m].point;
+            if (DistanceXZSquared(mp, to) < 64.0f && fabsf(mp.y - to.y) <= FloorTolerance &&
+                ObjectOrder(med, TASK_PUT_DOWN, w, false, &to))
             {
-                ObjectOrder(med, TASK_PUT_DOWN, w, false, &g_medicTo[m]);
                 MarkDelivered(w, now);
                 g_medicPhase[m] = 3; g_medicSince[m] = now;
                 Log("medic %d: at the point - putting the wounded down; the Medic job heals from here", m);
@@ -232,26 +265,44 @@ static void MedicTick()
     unsigned long now = GetTickCount();
     if (now - g_medicTick < 2000) return;
     g_medicTick = now;
+    if (!g_haveRally)
+    {
+        int active = 0;
+        while (active < g_medics && !g_medicPhase[active]) ++active;
+        if (active == g_medics) return;
+    }
     void* all[256]; int n = ReadAllPlayers(all, 256);
     SyncMedics(all, n);
     CarryTick(now);
     if (!g_haveRally) return;
-    // free medics fetch the nearest wounded not already being fetched and not already at the point
+    // Sample the wounded once per tick, then compare their distances for
+    // each free medic without repeating engine calls.
+    struct Wounded { void* character; Vec3 position; };
+    Wounded wounded[256];
+    int woundedCount = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        void* ch = all[i];
+        if (!IsWounded(ch) || BeingFetched(ch) || Carried(ch) || Delivered(ch, now)) continue;
+        Vec3 p;
+        if (!PosOf(ch, p)) continue;
+        if (DistanceXZSquared(p, g_rally.point) < 625.0f && fabsf(p.y - g_rally.point.y) <= FloorTolerance) continue;
+        wounded[woundedCount++] = {ch, p};
+    }
     for (int m = 0; m < g_medics; m++)
     {
         if (g_medicPhase[m] || g_medicTemp[m]) continue;
         void* med = g_medic[m]; if (!PtrOk(med) || CharBusyWhy(med)) continue;
         Vec3 mp; if (!PosOf(med, mp)) continue;
-        void* best = 0; float bd = 1e30f; Vec3 bp = { 0, 0, 0 };
-        for (int i = 0; i < n; i++)
+        int best = -1; float bd = 1e30f;
+        for (int i = 0; i < woundedCount; i++)
         {
-            void* ch = all[i]; if (ch == med || !IsWounded(ch) || BeingFetched(ch) || Carried(ch) || Delivered(ch, now)) continue;
-            Vec3 p; if (!PosOf(ch, p)) continue;
-            float wx = p.x - g_rally.x, wz = p.z - g_rally.z; if (wx * wx + wz * wz < 25.0f * 25.0f) continue;   // already at the point
-            float dx = p.x - mp.x, dz = p.z - mp.z, d = dx * dx + dz * dz;
-            if (d < bd) { bd = d; best = ch; bp = p; }
+            if (!wounded[i].character || wounded[i].character == med) continue;
+            const float distance = DistanceXZSquared(wounded[i].position, mp);
+            if (distance < bd) { bd = distance; best = i; }
         }
-        if (best) StartCarry(m, best, bp, g_rally, "medic");
+        if (best >= 0 && StartCarry(m, wounded[best].character, wounded[best].position, g_rally, "medic"))
+            wounded[best].character = nullptr;
     }
 }
 
@@ -275,8 +326,9 @@ static void Retreat()
     }
     if (nAll == 0) { Log("retreat: nobody standing"); return; }
     cAll.x /= nAll; cAll.z /= nAll;
-    Vec3 to; const char* how;
-    if (g_haveRally) { to = g_rally; how = "to the rally point"; }
+    SurfacePoint target = {};
+    const char* how;
+    if (g_haveRally) { target = g_rally; how = "to the rally point"; }
     else
     {
         float dx = 0, dz = 0;
@@ -289,9 +341,12 @@ static void Retreat()
             dx = -g_lastMarchHx; dz = -g_lastMarchHz; dl = 1.0f; how = "back the way the march came";
         }
         dx /= dl; dz /= dl;
-        to.x = cAll.x + dx * g_set.retreat; to.y = 0; to.z = cAll.z + dz * g_set.retreat;
-        if (UT_terrainHeight) { __try { to.y = UT_terrainHeight(to.x, to.z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
+        target.point = {cAll.x + dx * g_set.retreat, 0, cAll.z + dz * g_set.retreat};
     }
+    SurfaceHit destination;
+    if (!ProjectSlot(target, target.point, destination)) return;
+    target = destination.surface;
+    const Vec3& to = target.point;
     // Hold off for everyone standing: a retreat is the one order a held character must not come back from
     for (int i = 0; i < n; i++) if (kind[i] == 0 || kind[i] == 1) ReleaseHold(g_members[i]);
     // carriers: each wounded not already being fetched gets the nearest free standing member (those not under attack first);
@@ -312,13 +367,13 @@ static void Retreat()
             if (best < 0) continue;
             taken[best] = true; kind[w] = 4;
             int m = MedicIndex(g_members[best]); if (m < 0) m = RosterAdd(g_members[best], true);
-            if (m >= 0 && StartCarry(m, g_members[w], pos[w], to, "carrier")) carriers++;
-            else if (GroundOrder(g_members[best], &to)) runners++;
+            if (m >= 0 && StartCarry(m, g_members[w], pos[w], target, "carrier")) carriers++;
+            else if (GroundOrder(g_members[best], &to, destination.building)) runners++;
         }
     for (int i = 0; i < n; i++)
     {
         if (taken[i] || kind[i] >= 2) continue;
-        if (GroundOrder(g_members[i], &to)) runners++;
+        if (GroundOrder(g_members[i], &to, destination.building)) runners++;
     }
     int left = 0; for (int w = 0; w < n; w++) if (kind[w] == 2) left++;
     Log("retreat: %s %.0f, %.0f - %d run, %d carry the wounded, %d wounded, %d left: nobody free", how, to.x, to.z, runners, carriers, nWounded, left);

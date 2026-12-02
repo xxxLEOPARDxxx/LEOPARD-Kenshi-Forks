@@ -71,6 +71,18 @@ int main()
     Check(Read(log) == "previous session\n", "default-off does zero file writes and preserves existing log");
     Check(Read(settings).find("Debug=0\n") != std::string::npos, "old settings load with Debug off");
 
+    static int moves = 0, visibility = 0;
+    MG_setPosition = [](void*, int, int) { ++moves; };
+    MG_setVisible = [](void*, bool) { ++visibility; };
+    int testWidget = 0;
+    g_ghost[0] = {&testWidget, -100, -100, false};
+    g_ghostSpan = 1;
+    for (int i = 0; i < 1000; ++i) ShowOverlay(g_ghost[0], true, 20, 40);
+    Check(moves == 1 && visibility == 1, "stationary preview only moves and shows its widget once");
+    g_overlayLifetime.unlink(&testWidget);
+    ShowOverlay(g_ghost[0], false);
+    Check(!g_ghost[0].widget && visibility == 1, "unlink forgets the destroyed widget before another UI write");
+
     auto api = MakeApi();
     GD_idataIndex = reinterpret_cast<IdataIndex_t>(1);
     MCM_Describe(&api);

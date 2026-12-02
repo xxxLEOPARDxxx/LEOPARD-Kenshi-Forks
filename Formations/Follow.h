@@ -3,7 +3,7 @@
 // HOW THE GAME DOES IT. Blackboard::buildFormation (one Blackboard per squad) lays the followers out:
 // each gets an offset from the leader, kept in Blackboard::characterFormationPosition, and the movement
 // asks for it through Blackboard::getFormationPositionOffset(Character*). The shape is the faction's
-// idata["squad formation"]: 0 Random, 1 Military, 2 Caravan (anything else - buildFormation lays nobody
+// idata["squad formation"]: 0 Random, 1 Caravan, 2 Military (anything else - buildFormation lays nobody
 // out). The AI tab's "Follow Formation" drop-down edits that int in place (ManagementScreen::refreshAI ->
 // DatapanelGUI::setLineDropBox(label, 0, &idata[...]), then addAValue x3).
 //
@@ -26,7 +26,7 @@
 //    the same squad there got the formation": the game saves only picked fields of the faction (the
 //    shape itself as "formation" in the player record), while its data lives on in memory between
 //    loads, so our keys leaked from one save into the next and were never written.
-//    The game's own "squad formation" stays 0..2 (our shape -> 1, Military) - a save played without
+//    The game's own "squad formation" stays 0..2 (our shape -> 2, Military) - a save played without
 //    the plugin falls back to the game's shapes instead of laying nobody out.
 //  - The AI tab's drop-down is pointed at our default and gets our shapes after the game's three.
 
@@ -36,6 +36,24 @@ enum { FS_RANDOM = 0, FS_MILITARY, FS_CARAVAN, FS_WEDGE, FS_LINE, FS_RING, FS_RH
 // FS_ECHELON stays a number (a save may hold it) but is no longer offered: the owner, 17.10.2026 -
 // "Echelon: remove, not needed". Ids are never renumbered - Formations.save keeps them.
 static bool FollowOffered(int s) { return s != FS_ECHELON; }
+// The stock AI selector registers Random (0), Military (2), then Caravan (1).
+// Formations.save and the MCM choices retain the existing plugin IDs above.
+enum { NATIVE_FOLLOW_RANDOM = 0, NATIVE_FOLLOW_CARAVAN = 1, NATIVE_FOLLOW_MILITARY = 2 };
+
+static int FollowFromNative(int mode)
+{
+    if (mode == NATIVE_FOLLOW_RANDOM) return FS_RANDOM;
+    if (mode == NATIVE_FOLLOW_CARAVAN) return FS_CARAVAN;
+    return FS_MILITARY;
+}
+
+static int FollowToNative(int shape)
+{
+    if (shape == FS_RANDOM) return NATIVE_FOLLOW_RANDOM;
+    if (shape == FS_CARAVAN) return NATIVE_FOLLOW_CARAVAN;
+    return NATIVE_FOLLOW_MILITARY;
+}
+
 static const float FOLLOW_STEP = 22.0f;   // the game's own spacing in Military
 
 // A shape drawn as a picture (the owner's screenshots of Moth and Chevron): the points of one layer,
@@ -164,6 +182,10 @@ typedef void* (*CH_getPlatoon_t)(void* ch);
 static CH_getPlatoon_t CH_getPlatoon = 0;
 typedef const void* (*AP_getName_t)(void* ap);
 static AP_getName_t AP_getName = 0;
+typedef void* (*PL_getBlackboard_t)(void* platoon);
+static PL_getBlackboard_t PL_getBlackboard = 0;
+typedef void (*BB_notifyFormation_t)(void* bb);
+static BB_notifyFormation_t BB_notifyFormation = 0;
 typedef unsigned char* (*IdataIndex_t)(void* map, const void* key);    // boost map operator[]: the node, value at +0x28
 static IdataIndex_t GD_idataIndex = 0;
 typedef void* (*DP_setLineDropBox_t)(void* panel, const void* label, int cat, int* value, bool b, float f);
@@ -225,6 +247,7 @@ struct FollowTable { int n; FollowSlot slot[SQUAD_MAX * 4]; };
 static FollowTable g_followTab[2];
 static volatile LONG g_followActive = 0;            // which table the hook reads
 static void* g_playerFactionData = 0;               // main thread
+static void* g_followDropBox = 0;                   // while the AI tab adds its stock choices
 
 // Our choices (main thread: the tick, the AI tab, MCM and the save/load hooks all run there).
 static int g_followDefault = -1;                    // -1: not chosen yet - the game's own value is taken; the AI tab's drop-down points here
@@ -288,12 +311,47 @@ static int FollowSquads(void** squads, int max)
     return ns;
 }
 
+static void* FollowPlatoon(void* squad)
+{
+    void* platoon = nullptr;
+    CopyGuarded(&platoon, (unsigned char*)squad + 0x78, sizeof(platoon));
+    return platoon;
+}
+
+static bool FollowSyncNative(int* setting, int mode, void* const* squads, int count)
+{
+    if (!setting) return false;
+    __try
+    {
+        if (*setting == mode) return true;
+        *setting = mode;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: updating the game's default formation faulted"); return false; }
+
+    // The AI tab dirties the native offsets when it writes the plugin's choice.
+    // A native lookup may already have used that signal with the previous mode.
+    if (PL_getBlackboard && BB_notifyFormation)
+        for (int i = 0; i < count; ++i)
+        {
+            void* platoon = FollowPlatoon(squads[i]);
+            if (!PtrOk(platoon)) continue;
+            __try
+            {
+                void* bb = PL_getBlackboard(platoon);
+                if (PtrOk(bb)) BB_notifyFormation(bb);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: refreshing the game's formation offsets faulted"); }
+        }
+    return true;
+}
+
+static const unsigned long FOLLOW_TICK_MS = 500;
 static unsigned long g_followTickAt = 0;
 static int g_followLastDefault = -1;
 static void FollowTick()
 {
     unsigned long now = GetTickCount();
-    if (now - g_followTickAt < 500) return;
+    if (now - g_followTickAt < FOLLOW_TICK_MS) return;
     g_followTickAt = now;
     // Review 17.10.2026: nothing of ours in use (the game's shape for all, no squad picks) - no walk over
     // the player's characters at all; the table is emptied once so the hook passes everything through.
@@ -306,26 +364,28 @@ static void FollowTick()
     if (!ns) return;
 
     // the player faction's data and our keys in it
-    void* platoon = 0; CopyGuarded(&platoon, (unsigned char*)squads[0] + 0x78, sizeof(platoon));
-    void* fd = PlatoonFactionData(platoon);
+    void* fd = PlatoonFactionData(FollowPlatoon(squads[0]));
     if (!fd) return;
     if (fd != g_playerFactionData) { g_playerFactionData = fd; g_followLastDefault = -1; }
     if (g_followDefault < 0)
     {
         // nothing chosen in this save yet (no Formations.save): the game's own shape is the default
         int* game = IdataRef(fd, "squad formation");
-        g_followDefault = (game && *game >= 0 && *game <= FS_CARAVAN) ? *game : FS_MILITARY;
+        __try { g_followDefault = game ? FollowFromNative(*game) : FS_MILITARY; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: reading the game's default formation faulted"); return; }
         Log("follow: default shape taken from the game - %d", g_followDefault);
         g_followLastDefault = -1;
     }
     int def = FollowDefault();
     if (def != g_followLastDefault)
     {
-        // the game's own value follows ours where it can; our shape -> Military, the game's fallback
         int* game = IdataRef(fd, "squad formation");
-        if (game) { int want = def <= FS_CARAVAN ? def : FS_MILITARY; if (*game != want) { *game = want; } }
-        Log("follow: default shape %d", def);
-        g_followLastDefault = def;
+        const int mode = FollowToNative(def);
+        if (FollowSyncNative(game, mode, squads, ns))
+        {
+            Log("follow: default shape %d, native mode %d", def, mode);
+            g_followLastDefault = def;
+        }
     }
 
     // build the inactive table
@@ -365,7 +425,6 @@ static const Vec3* hook_bbOffset(void* bb, void* ch)
 }
 
 // ------------------------------------------------------------------ the AI tab's drop-down
-static void* g_followDropBox = 0;
 static int g_followLang = 0;
 static const char* const FOLLOW_NAMES[FS_COUNT][3] = {
     { "Random", "Случайным", "随机" }, { "Military", "Военным", "军队" }, { "Caravan", "Караванным", "商队" },
@@ -379,9 +438,9 @@ static void* hook_setLineDropBox(void* panel, const void* label, int cat, int* v
     // the AI tab's "Follow Formation": its value is the player faction's idata["squad formation"]
     __try
     {
-        if (g_playerFactionData && value && value == IdataRef(g_playerFactionData, "squad formation"))
+        if (orig_addAValue && g_playerFactionData && value && value == IdataRef(g_playerFactionData, "squad formation"))
         {
-            if (g_followDefault < 0) g_followDefault = (*value >= 0 && *value <= FS_CARAVAN) ? *value : FS_MILITARY;
+            if (g_followDefault < 0) g_followDefault = FollowFromNative(*value);
             void* line = orig_setLineDropBox(panel, label, cat, &g_followDefault, b, f);
             g_followDropBox = line;
             return line;
@@ -402,8 +461,9 @@ static CB_setMaxListLength_t CB_setMaxListLength = 0;
 
 static void hook_addAValue(void* line, const void* text, int value)
 {
-    if (line != g_followDropBox) { orig_addAValue(line, text, value); return; }
-    if (value != FS_CARAVAN) return;                        // the game's Random and Military: added below, in order
+    if (!g_followDropBox || line != g_followDropBox) { orig_addAValue(line, text, value); return; }
+    if (value != NATIVE_FOLLOW_CARAVAN) return;             // the last stock row, after Random and Military
+    g_followDropBox = nullptr;
     __try
     {
         int order[FS_COUNT];
@@ -452,9 +512,8 @@ static void* FindIdataIndex(void* refreshAI)
 
 // ------------------------------------------------------------------ Formations.save in the save folder
 // SaveFileSystem::writeFile/readFile(name) give the path of a file inside the save's folder (writeFile:
-// its temp folder, before the copy is queued). They return a std::string through a hidden pointer; the
-// game builds it, and a path longer than 15 characters sits in the game's heap - we never free it (a
-// path per save or load), freeing it with our own runtime would be a crash.
+// its temp folder, before the copy is queued). The returned string belongs to
+// the game's CRT, not to the CRT statically linked into this plugin.
 typedef bool  (*SFS_saveGame_t)(void* sfs, const void* path);
 typedef void  (*SFS_loadGame_t)(void* sfs, const void* path);
 typedef void  (*SFS_newGame_t)(void* sfs);
@@ -463,20 +522,57 @@ static SFS_saveGame_t orig_sfsSaveGame = 0;
 static SFS_loadGame_t orig_sfsLoadGame = 0;
 static SFS_newGame_t  orig_sfsNewGame = 0;
 static SFS_pathOf_t   SFS_writeFile = 0, SFS_readFile = 0;
+static void (*SFS_releaseString)(GStr*) = nullptr;
 static const char FOLLOW_FILE[] = "Formations.save";   // 15 characters - fits the string's own buffer
+
+static void InitSaveStringRelease()
+{
+    // Checked against Steam 1.0.65. The verified routine releases a heap
+    // buffer through the game's own allocator and resets the inline storage.
+    static const unsigned char expected[] = {
+        0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x83,0x79,0x18,0x10,0x48,0x8b,0xd9,0x72,0x08,
+        0x48,0x8b,0x09,0xe8,0xb0,0xc4,0xe6,0x00,0x48,0xc7,0x43,0x18,0x0f,0x00,0x00,0x00,
+        0x48,0xc7,0x43,0x10,0x00,0x00,0x00,0x00,0xc6,0x03,0x00,0x48,0x83,0xc4,0x20,0x5b,0xc3
+    };
+    const auto* exe = reinterpret_cast<const unsigned char*>(GetModuleHandleA(nullptr));
+    if (!exe) return;
+    const unsigned char* address = exe + 0x69160;
+    unsigned char actual[sizeof(expected)];
+    if (CopyGuarded(actual, address, sizeof(actual)) && !memcmp(actual, expected, sizeof(actual)))
+        SFS_releaseString = reinterpret_cast<decltype(SFS_releaseString)>(const_cast<unsigned char*>(address));
+}
 
 static bool FollowPathOf(SFS_pathOf_t fn, void* sfs, char* out, size_t outSize)
 {
     GStr name; char store[32]; GStrSet(name, FOLLOW_FILE, store, sizeof(store));
     GStr path; memset(&path, 0, sizeof(path)); path.cap = 15;
     __try { fn(sfs, &path, &name); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    return GStrRead(&path, out, outSize) && out[0];
+    const char* text = path.cap >= 16 ? path.ptr : path.buf;
+    const bool copied = path.size != 0 && path.size < outSize && path.size <= path.cap &&
+                        CopyGuarded(out, text, path.size);
+    if (copied) out[path.size] = '\0';
+    if (path.cap >= 16 && path.ptr && SFS_releaseString)
+    {
+        __try { SFS_releaseString(&path); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: releasing the native save path failed"); }
+    }
+    return copied && out[0];
+}
+
+static void ClearFollowRuntime()
+{
+    g_followLastDefault = -1; g_followTickAt = 0;
+    g_playerFactionData = nullptr;
+    g_followDropBox = nullptr;
+    LONG back = 1 - g_followActive;
+    g_followTab[back].n = 0;
+    InterlockedExchange(&g_followActive, back);
 }
 
 static void FollowClear()
 {
     g_followDefault = -1; g_followPickN = 0;
-    g_followLastDefault = -1; g_followTickAt = 0;
+    ClearFollowRuntime();
 }
 
 static void FollowWrite(void* sfs)
@@ -519,7 +615,16 @@ static void FollowRead(void* sfs)
 
 static bool hook_sfsSaveGame(void* sfs, const void* path)
 {
-    __try { FollowWrite(sfs); } __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: writing %s faulted", FOLLOW_FILE); }
+    __try
+    {
+        if (g_followDefault != g_followLastDefault)
+        {
+            g_followTickAt = GetTickCount() - FOLLOW_TICK_MS;
+            FollowTick();
+        }
+        FollowWrite(sfs);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("follow: writing %s faulted", FOLLOW_FILE); }
     return orig_sfsSaveGame(sfs, path);
 }
 static void hook_sfsLoadGame(void* sfs, const void* path)
@@ -538,12 +643,15 @@ static void FollowInstall(HMODULE kl)
 {
     CH_getPlatoon = (CH_getPlatoon_t)Real(GetProcAddress(kl, "?getPlatoon@Character@@QEBAPEAVActivePlatoon@@XZ"));
     AP_getName = (AP_getName_t)Real(GetProcAddress(kl, "?getName@ActivePlatoon@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ"));
+    PL_getBlackboard = (PL_getBlackboard_t)Real(GetProcAddress(kl, "?getBlackboard@Platoon@@QEAAPEAVBlackboard@@XZ"));
+    BB_notifyFormation = (BB_notifyFormation_t)Real(GetProcAddress(kl, "?nodifyFormationUpdate@Blackboard@@QEAAXXZ"));
     GD_idataIndex = (IdataIndex_t)FindIdataIndex(Real(GetProcAddress(kl, "?refreshAI@ManagementScreen@@QEAAXXZ")));
     g_followLang = formations_mcm::CurrentLang();
     HMODULE mygui = GetModuleHandleA("MyGUIEngine_x64.dll");
     if (mygui) CB_setMaxListLength = (CB_setMaxListLength_t)GetProcAddress(mygui, "?setMaxListLength@ComboBox@MyGUI@@QEAAXH@Z");
     LogAvailability(CH_getPlatoon && GD_idataIndex, "Follow formations", "squad or AI tab lookup failed");
     LogAvailability(AP_getName != nullptr, "Squad names", "per-squad choices are unavailable");
+    LogAvailability(PL_getBlackboard && BB_notifyFormation, "Native formation refresh", "default changes may wait for a game-driven rebuild");
     if (!CH_getPlatoon || !GD_idataIndex) return;
     Hook("Blackboard::getFormationPositionOffset",
          GetProcAddress(kl, "?getFormationPositionOffset@Blackboard@@QEAAAEBVVector3@Ogre@@PEAVCharacter@@@Z"),
@@ -553,6 +661,7 @@ static void FollowInstall(HMODULE kl)
          (void*)&hook_setLineDropBox, (void**)&orig_setLineDropBox);
     SFS_writeFile = (SFS_pathOf_t)Real(GetProcAddress(kl, "?writeFile@SaveFileSystem@@QEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV23@@Z"));
     SFS_readFile = (SFS_pathOf_t)Real(GetProcAddress(kl, "?readFile@SaveFileSystem@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV23@@Z"));
+    InitSaveStringRelease();
     Hook("SaveFileSystem::saveGame",
          GetProcAddress(kl, "?saveGame@SaveFileSystem@@QEAA_NAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z"),
          (void*)&hook_sfsSaveGame, (void**)&orig_sfsSaveGame);

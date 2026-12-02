@@ -311,7 +311,7 @@ static bool GuiHasKeyboard()
 static bool ModifierHeld() { return g_modKey.vk != 0 && HoldKey::Held(g_modKey); }
 
 // ------------------------------------------------------- the engine doors
-struct Vec3 { float x, y, z; };
+#include "SurfacePolicy.h"
 struct Ray  { Vec3 origin, dir; };
 typedef void  (*mainLoop_t)(void* self, float dt);
 typedef void  (*piUpdate_t)(void* self);
@@ -467,58 +467,22 @@ static void hook_playerMove(void* pi, const Vec3* pos, void* building)
 
 // ----------------------------------------------------------- the ground cast
 //
-// THE SURFACE UNDER THE CURSOR (1.4.1; owner: the banner "sticks to the ground despite placing it on buildings and walls. you would need
-// to see how the ghost buildings place when opening the build menu because they work great"). The ghost is placed from a physHit
-// (PreviewBuilding::buildingPlacementUpdate(physHit&, ...)) that PlayerInterface::mouseScan fills with UtilityT::getMouseRay +
-// UtilityT::rayTrace(hit, ray, 0x7879e00) - the game's own physics trace, buildings included. All three are KenshiLib exports, and so is
-// physHit's constructor: physHit(bool, bool, float maxDistance) - the corpus at 0x140168d30: +0 max distance, +4 aborted, +7 hit, +8 the
-// point (Vector3), +0x14 the normal, +0x30 a hand (vtable set by the ctor), +0x50 the group, +0x58 the object; 0x60 bytes. The terrain
-// march below stays as the fallback and as the check on SPACE: the trace answers in the game's own space; if its x,z sit far from the
-// terrain march's (the floating-origin shift), the last shift is added. Unread until the boot: which space, and the two bools' meaning
-// (mouseScan passes a global and 0; getLastGroundTraceResultMT passes 0 and 1).
+// The game's mouse ray is already in world space. A physHit with needsGroup
+// enabled supplies the surface and its collision group for floor selection.
 typedef void* (*PH_ctor_t)(void* hit, bool a, bool b, float maxDist);
 typedef void* (*UT_getMouseRay_t)(Ray* out);                          // Ray by value: through the hidden pointer
-typedef void  (*UT_rayTrace_t)(void* hit, const Ray* ray, unsigned mask);
+typedef void  (*UT_trace_t)(void* hit, const Vec3* origin, const Vec3* direction, unsigned mask);
 typedef unsigned short (*PH_group_t)(void* hit);
 typedef void* (*PH_getBuilding_t)(void* hit);
-static PH_ctor_t PH_ctor = 0; static UT_getMouseRay_t UT_getMouseRay = 0; static UT_rayTrace_t UT_rayTrace = 0; static PH_group_t PH_group = 0; static PH_getBuilding_t PH_getBuilding = 0;
-static const unsigned MOUSE_SCAN_MASK = 0x7879e00u;                   // mouseScan's own mask
-static Vec3 g_lastShift = { 0, 0, 0 };                                // the world-minus-Ogre shift the terrain march last measured
-static bool CursorToSurface(Vec3& out, const char** what)
-{
-    if (!PH_ctor || !UT_getMouseRay || !UT_rayTrace) return false;
-    unsigned char hit[0x60]; memset(hit, 0, sizeof(hit)); Ray ray = { { 0, 0, 0 }, { 0, 0, 0 } };
-    float px = 0, py = 0, pz = 0; bool flag = false; unsigned short group = 0; void* bld = 0;
-    __try
-    {
-        PH_ctor(hit, false, false, 100000.0f);
-        UT_getMouseRay(&ray);
-        UT_rayTrace(hit, &ray, MOUSE_SCAN_MASK);
-        flag = hit[7] != 0;
-        memcpy(&px, hit + 8, 4); memcpy(&py, hit + 12, 4); memcpy(&pz, hit + 16, 4);
-        if (what && PH_group) group = PH_group(hit);
-        if (what && PH_getBuilding) bld = PH_getBuilding(hit);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("surface: the game's trace faulted - DISARMED; the terrain march serves"); PH_ctor = 0; return false; }
-    if (!flag) return false;
-    out.x = px; out.y = py; out.z = pz;
-    if (what)
-    {
-        static char whatBuf[64];
-        _snprintf_s(whatBuf, sizeof(whatBuf), _TRUNCATE, "%s (group %u)", bld ? "a building" : "the ground", (unsigned)group);
-        *what = whatBuf;
-    }
-    return true;
-}
+static PH_ctor_t PH_ctor = 0; static UT_getMouseRay_t UT_getMouseRay = 0; static UT_trace_t UT_trace = 0; static PH_group_t PH_group = 0; static PH_getBuilding_t PH_getBuilding = 0;
 // The cursor in the game window, 0..1 across the client area; the camera's ray
 // through it; the ray marched until it dips under the terrain, then bisected.
-static bool CursorToGround(Vec3& out, int* dbgX = 0, int* dbgY = 0)
+static bool CursorToGround(Vec3& out)
 {
     void* cam = MainCamera();
     if (!cam || !CAM_getRay || !UT_terrainHeight) return false;
     HWND hw = GetForegroundWindow(); POINT p; RECT rc;
     if (!hw || !GetCursorPos(&p) || !ScreenToClient(hw, &p) || !GetClientRect(hw, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
-    if (dbgX) *dbgX = (int)p.x; if (dbgY) *dbgY = (int)p.y;
     float x01 = (float)p.x / (float)rc.right, y01 = (float)p.y / (float)rc.bottom;
     if (x01 < 0 || x01 > 1 || y01 < 0 || y01 > 1) return false;
     Ray ray = { { 0, 0, 0 }, { 0, 0, 0 } };
@@ -554,7 +518,6 @@ static bool CursorToGround(Vec3& out, int* dbgX = 0, int* dbgY = 0)
         if (g_camDiag) Log("cast: game camera %.1f, %.1f, %.1f; ogre camera %.1f, %.1f, %.1f; shift %.1f, %.1f, %.1f%s", wc.x, wc.y, wc.z, lc.x, lc.y, lc.z, shift.x, shift.y, shift.z, haveShift ? "" : " (NOT read)");
     }
     if (!haveShift) { if (g_camDiag) Log("cast: no world shift - refusing rather than ordering into the wrong space"); return false; }
-    g_lastShift = shift;                                    // remembered for the surface trace's space check (1.4.1)
     ray.origin.x += shift.x; ray.origin.y += shift.y; ray.origin.z += shift.z;
     if (g_camDiag)
     {
@@ -584,6 +547,8 @@ static bool CursorToGround(Vec3& out, int* dbgX = 0, int* dbgY = 0)
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+
+#include "Surface.h"
 
 // ------------------------------------------------------------- the squad
 static const int SQUAD_MAX = 64;
@@ -629,28 +594,33 @@ static Vec3 FollowOffset(int s, int i, int n);   // Follow.h - the follow shapes
 
 // nearest-first assignment: each slot in turn takes the closest unassigned
 // character, so nobody crosses the whole formation to reach a far slot
-static void* g_slotChar[SQUAD_MAX]; static Vec3 g_slotPos[SQUAD_MAX]; static int g_slotCount = 0;
-static void Assign(int n, Vec3* slots)
+struct AssignedSlot { void* character; SurfaceHit hit; };
+static int AssignSlots(int n, const Vec3* slots, const SurfacePoint& anchor, AssignedSlot* assigned)
 {
     bool used[SQUAD_MAX] = { false };
-    Vec3 pos[SQUAD_MAX];
-    for (int i = 0; i < n; i++) { pos[i].x = pos[i].y = pos[i].z = 0; if (CH_getPosition) { __try { CH_getPosition(g_members[i], &pos[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { } } }
-    g_slotCount = 0;
+    Vec3 pos[SQUAD_MAX] = {};
+    for (int i = 0; i < n; i++)
+    {
+        __try { if (CH_getPosition) CH_getPosition(g_members[i], &pos[i]); else used[i] = true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { used[i] = true; }
+    }
+    int count = 0;
     for (int s = 0; s < n; s++)
     {
+        SurfaceHit hit;
+        if (!ProjectSlot(anchor, slots[s], hit)) continue;
         int best = -1; float bd = 1e30f;
         for (int i = 0; i < n; i++)
         {
             if (used[i]) continue;
-            float dx = pos[i].x - slots[s].x, dz = pos[i].z - slots[s].z, d = dx * dx + dz * dz;
+            const float d = DistanceXZSquared(pos[i], hit.surface.point);
             if (d < bd) { bd = d; best = i; }
         }
         if (best < 0) break;
         used[best] = true;
-        g_slotChar[g_slotCount] = g_members[best]; g_slotPos[g_slotCount] = slots[s];
-        if (UT_terrainHeight) { __try { g_slotPos[g_slotCount].y = UT_terrainHeight(slots[s].x, slots[s].z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
-        g_slotCount++;
+        assigned[count++] = {g_members[best], hit};
     }
+    return count;
 }
 // THE ORDER, per slot: the game's Hold on (Character::setStandingOrder 12, the
 // Hold button's own call), then the game's own per-character right-click move.
@@ -658,12 +628,14 @@ static void Assign(int n, Vec3* slots)
 // them to a shape" - the recipe done by hand ("toggled hold and right clicked")
 // is the one that readied up, so it is done exactly that way and nothing else:
 // no location of the plugin's making, no loop afterwards, the game holds.
-static int OrderToSlots()
+static int OrderToSlots(const AssignedSlot* assigned, int count)
 {
     int sent = 0, held = 0;
-    for (int i = 0; i < g_slotCount; i++)
+    for (int i = 0; i < count; i++)
     {
-        void* ch = g_slotChar[i]; if (!PtrOk(ch)) continue;
+        void* ch = assigned[i].character; if (!PtrOk(ch)) continue;
+        const SurfaceHit& hit = assigned[i].hit;
+        if (!CH_playerMoveOrderDefault && (hit.building || !CH_addJob)) continue;
         const char* why = CharBusyWhy(ch);
         if (why && strcmp(why, "under attack") != 0) { Log("   slot %d skipped: %s", i, why); continue; }
         if (CH_setStandingOrder && g_set.hold)
@@ -673,23 +645,24 @@ static int OrderToSlots()
         }
         __try
         {
-            if (CH_playerMoveOrderDefault) CH_playerMoveOrderDefault(ch, 0, 0, &g_slotPos[i]);
-            else if (CH_addJob) CH_addJob(ch, TASK_MOVE_CUS_ORDERED, 0, false, false, &g_slotPos[i]);
-            else continue;
+            if (CH_playerMoveOrderDefault) CH_playerMoveOrderDefault(ch, hit.building, 0, &hit.surface.point);
+            else CH_addJob(ch, TASK_MOVE_CUS_ORDERED, 0, false, false, &hit.surface.point);
             sent++;
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("order: the move order faulted - disarming"); CH_playerMoveOrderDefault = 0; CH_addJob = 0; return sent; }
     }
-    Log("   hold %s for %d of %d; moved by %s", g_set.hold ? "on" : "left alone (Hold=0)", held, g_slotCount, CH_playerMoveOrderDefault ? "Character::playerMoveOrderDefault (the game's own click)" : "Character::addJob");
+    Log("   hold %s for %d of %d; moved by %s", g_set.hold ? "on" : "left alone (Hold=0)", held, count, CH_playerMoveOrderDefault ? "Character::playerMoveOrderDefault (the game's own click)" : "Character::addJob");
     return sent;
 }
 
 // -------------------------------------------------------------- the drag
 static bool  g_dragging = false;
-static Vec3  g_dragA = { 0, 0, 0 }, g_dragB = { 0, 0, 0 };
-static bool  g_rbDown = false, g_modWasDown = false;
+static SurfacePoint g_dragA = {};
+static Vec3 g_dragB = {}, g_dragCharacter = {};
+static bool g_haveDragCharacter = false;
+static DWORD g_dragSample = 0;
+static bool  g_rbDown = false;
 static bool  g_keyDown[10] = { false };
-static unsigned long g_lastHoldTick = 0, g_lastHUD = 0;
 
 static void ApplyFormation()
 {
@@ -702,28 +675,76 @@ static void ApplyFormation()
     {
         Vec3 p = { 0, 0, 0 }; bool okp = false;
         __try { CH_getPosition(g_members[0], &p); okp = true; } __except (EXCEPTION_EXECUTE_HANDLER) { }
-        float dx = g_dragA.x - p.x, dz = g_dragA.z - p.z;
-        if (okp && dx * dx + dz * dz > 3000.0f * 3000.0f) { ErrorLog("formation: REFUSED - the drag (%.0f, %.0f) is %.0f units from the squad (%.0f, %.0f); the cast is wrong", g_dragA.x, g_dragA.z, sqrtf(dx * dx + dz * dz), p.x, p.z); return; }
+        const float distance = DistanceXZSquared(g_dragA.point, p);
+        if (okp && distance > 3000.0f * 3000.0f) { ErrorLog("formation: the drag is %.0f units from the squad", sqrtf(distance)); return; }
     }
     Vec3 slots[SQUAD_MAX];
-    int k = Layout(g_set.shape, n, g_dragA, g_dragB, Spacing(), slots);
-    Assign(k, slots);
-    int sent = OrderToSlots();
+    int k = Layout(g_set.shape, n, g_dragA.point, g_dragB, Spacing(), slots);
+    AssignedSlot assigned[SQUAD_MAX];
+    const int count = AssignSlots(k, slots, g_dragA, assigned);
+    int sent = OrderToSlots(assigned, count);
     Log("formation: %s for %d selected, %d ordered (drag %.0f,%.0f -> %.0f,%.0f, %.0f long)%s",
-        SHAPE_NAMES[g_set.shape], n, sent, g_dragA.x, g_dragA.z, g_dragB.x, g_dragB.z,
-        sqrtf((g_dragB.x - g_dragA.x) * (g_dragB.x - g_dragA.x) + (g_dragB.z - g_dragA.z) * (g_dragB.z - g_dragA.z)), "; hold on");
+        SHAPE_NAMES[g_set.shape], n, sent, g_dragA.point.x, g_dragA.point.z, g_dragB.x, g_dragB.z,
+        sqrtf(DistanceXZSquared(g_dragA.point, g_dragB)), g_set.hold ? "; hold on" : "");
 }
 
 #include "Ghost.h"
 #include "Moves.h"
 #include "Readout.h"
 static void FollowTick();   // Follow.h (17.10.2026): shapes for following the leader
+static void ClearFollowRuntime();
 
-static float DragLen() { float dx = g_dragB.x - g_dragA.x, dz = g_dragB.z - g_dragA.z; return sqrtf(dx * dx + dz * dz); }
+static void ResetTransientFormations()
+{
+    g_dragging = false;
+    g_rbDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    GhostHide();
+    g_adv = false;
+    g_advN = 0;
+    g_advLeader = {};
+    g_haveMarch = false;
+    if (g_haveRally) ClearRally("the world is closing");
+    g_medics = g_deliveredN = 0;
+    g_medicTick = 0;
+    g_memberCount = 0;
+    g_playerIface = nullptr;
+    g_camCount = 0;
+    g_castCam = nullptr;
+    g_castCamSeen = 0;
+    ClearFollowRuntime();
+}
+
+static void (*orig_resetWorld)(void*) = nullptr;
+static void (*orig_clearWorld)(void*) = nullptr;
+static void hook_resetWorld(void* world) { ResetTransientFormations(); orig_resetWorld(world); }
+static void hook_clearWorld(void* world) { ResetTransientFormations(); orig_clearWorld(world); }
+
+static bool IsFormationDrag() { return DistanceXZSquared(g_dragA.point, g_dragB) >= 16.0f; }
+
+static bool SampleDragEnd(DWORD now)
+{
+    g_dragSample = now;
+    SurfacePoint endpoint;
+    if (!CursorTarget(g_haveDragCharacter ? &g_dragCharacter : nullptr, endpoint) ||
+        !ValidSlot(g_dragA, endpoint)) return false;
+    g_dragB = endpoint.point;
+    return true;
+}
+
+static bool GameWindowActive()
+{
+    DWORD pid = 0;
+    if (HWND window = GetForegroundWindow())
+        GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
+}
 static void hook_mainLoop(void* self, float dt)
 {
     if (orig_mainLoop) orig_mainLoop(self, dt);
-    bool mod = ModifierHeld() && !GuiHasKeyboard();   // no hotkey while a text box types (1.4.2; the Cuneiform chat's boot 7)
+    const bool modifier = ModifierHeld();
+    const bool gameActive = (modifier || g_dragging) && GameWindowActive();
+    const bool mod = modifier && gameActive && !GuiHasKeyboard();
+    if (g_dragging && !gameActive) { g_dragging = false; GhostHide(); }
     bool rb  = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
     RallyFlagUpdate(mod);
     AdvanceTick(false);
@@ -757,20 +778,36 @@ static void hook_mainLoop(void* self, float dt)
     // the drag: modifier + right button down starts it, release lays the formation
     if (rb && !g_rbDown && mod)
     {
-        int cx = 0, cy = 0;
         g_camDiag = DebugEnabled();                        // one detailed trace per drag start
-        if (ReadSelection() > 0 && g_camDiag && CH_getPosition) { Vec3 p = { 0, 0, 0 }; __try { CH_getPosition(g_members[0], &p); } __except (EXCEPTION_EXECUTE_HANDLER) { } Log("drag: first selected character at %.1f, %.1f, %.1f", p.x, p.y, p.z); }
-        if (CursorToGround(g_dragA, g_camDiag ? &cx : nullptr, g_camDiag ? &cy : nullptr)) { g_dragging = true; g_dragB = g_dragA; }
-        else Log("drag: no ground under the cursor (client %d,%d; cameras seen %d; the game's cast camera %s)", cx, cy, g_camCount, g_castCam ? "known" : "NOT seen yet - move the mouse over the world first");
+        const int selected = ReadSelection();
+        g_haveDragCharacter = selected > 0 && PosOf(g_members[0], g_dragCharacter);
+        if (selected > 0 && CursorTarget(g_haveDragCharacter ? &g_dragCharacter : nullptr, g_dragA))
+        {
+            g_dragging = true;
+            g_dragB = g_dragA.point;
+            g_dragSample = GetTickCount();
+        }
+        else Log("drag: no walkable surface under the cursor");
         g_camDiag = false;
     }
     if (rb && g_dragging)
     {
-        Vec3 b; if (CursorToGround(b)) g_dragB = b;
-        if (g_set.ghost && DragLen() >= 4.0f) GhostUpdate(g_memberCount, g_dragA, g_dragB); else GhostHide();
+        const DWORD now = GetTickCount();
+        if (now - g_dragSample >= 50) SampleDragEnd(now);
+        if (g_set.ghost && IsFormationDrag()) GhostUpdate(g_memberCount, g_dragA, g_dragB); else GhostHide();
     }
     // release: a drag is the shape; a click (under 4 units of drag) is the orderly move
-    if (!rb && g_rbDown && g_dragging) { g_dragging = false; GhostHide(); if (DragLen() < 4.0f) OrderlyMove(g_dragA); else ApplyFormation(); }
+    if (!rb && g_rbDown && g_dragging)
+    {
+        const bool validRelease = SampleDragEnd(GetTickCount());
+        g_dragging = false;
+        GhostHide();
+        if (validRelease)
+        {
+            if (IsFormationDrag()) ApplyFormation();
+            else OrderlyMove(g_dragA);
+        }
+    }
     g_rbDown = rb;
 }
 
@@ -1048,16 +1085,22 @@ __declspec(dllexport) void startPlugin()
 
     Hook("GameWorld main loop", GetProcAddress(kl, "?_NV_mainLoop_GPUSensitiveStuff@GameWorld@@QEAAXM@Z"), (void*)&hook_mainLoop, (void**)&orig_mainLoop);
     Hook("PlayerInterface::update", GetProcAddress(kl, "?update@PlayerInterface@@QEAAXXZ"), (void*)&hook_piUpdate, (void**)&orig_piUpdate);
+    Hook("GameWorld::resetGame (formation state)", GetProcAddress(kl, "?resetGame@GameWorld@@QEAAXXZ"), (void*)&hook_resetWorld, (void**)&orig_resetWorld);
+    Hook("GameWorld teardown (formation state)", GetProcAddress(kl, "?_clearAndDestroyGameWorldStuff@GameWorld@@QEAAXXZ"), (void*)&hook_clearWorld, (void**)&orig_clearWorld);
     FollowInstall(kl);
     if (ogre) Hook("Camera::setPosition", GetProcAddress(ogre, "?setPosition@Camera@Ogre@@QEAAXAEBVVector3@2@@Z"), (void*)&hook_camSetPos, (void**)&orig_camSetPos);
 
     CAM_getRay = ogre ? (camRay_t)GetProcAddress(ogre, "?getCameraToViewportRay@Camera@Ogre@@QEBAXMMPEAVRay@2@@Z") : 0;
     PH_ctor = (PH_ctor_t)Real(GetProcAddress(kl, "??0physHit@@QEAA@_N0M@Z"));                                   // 1.4.1: the surface under the cursor, the ghost building's own trace
     UT_getMouseRay = (UT_getMouseRay_t)Real(GetProcAddress(kl, "?getMouseRay@UtilityT@@SA?AVRay@Ogre@@XZ"));
-    UT_rayTrace = (UT_rayTrace_t)Real(GetProcAddress(kl, "?rayTrace@UtilityT@@SAXAEAVphysHit@@AEBVRay@Ogre@@I@Z"));
+    UT_trace = (UT_trace_t)Real(GetProcAddress(kl, "?trace@UtilityT@@SAXAEAVphysHit@@AEBVVector3@Ogre@@1I@Z"));
     PH_group = (PH_group_t)Real(GetProcAddress(kl, "?group@physHit@@QEBAGXZ"));
     PH_getBuilding = (PH_getBuilding_t)Real(GetProcAddress(kl, "?getBuilding@physHit@@QEAAPEAVBuilding@@XZ"));
-    LogAvailability(PH_ctor && UT_getMouseRay && UT_rayTrace, "Cursor surface trace", "using terrain height");
+    RO_getHandle = (GetObjectHandle)Real(GetProcAddress(kl, "?getHandle@RootObjectBase@@QEBAAEBVhand@@XZ"));
+    Hand_getCharacter = (decltype(Hand_getCharacter))Real(GetProcAddress(kl, "?getCharacter@hand@@QEBAPEAVCharacter@@XZ"));
+    InitSurfaces((FloorForGroup)Real(GetProcAddress(kl, "?getFloorNumber@UtilityT@@SAHH@Z")));
+    LogAvailability(HasCursorSurfaceApi(), "Cursor and slot surface trace", "outdoor fallback only");
+    LogAvailability(RO_getHandle && Hand_getCharacter, "Character handles", "march and rally rescues unavailable");
     GhostInit(GetModuleHandleA("MyGUIEngine_x64.dll"), ogre);
     MovesInit(kl);
     formation_hud::Init(kl, GetModuleHandleA("MyGUIEngine_x64.dll"));

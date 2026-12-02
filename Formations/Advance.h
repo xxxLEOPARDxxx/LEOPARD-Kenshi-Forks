@@ -31,10 +31,10 @@
 //
 // A plain right-click, a new formation drag or a new move ends the advance.
 static bool  g_adv = false;
-static void* g_advLeader = 0;
-static Vec3  g_advTo = { 0, 0, 0 };
+static CharacterRef g_advLeader = {};
+static SurfacePoint g_advTo = {};
 static int   g_advN = 0;                                   // followers
-static void* g_advCh[SQUAD_MAX];
+static CharacterRef g_advCh[SQUAD_MAX];
 static float g_advAlong[SQUAD_MAX], g_advAcross[SQUAD_MAX];   // the follower's place relative to the leader, in the column's frame
 static Vec3  g_advLastOrder[SQUAD_MAX];
 static float g_advHx = 0, g_advHz = -1;                    // the heading (unit, xz)
@@ -61,18 +61,18 @@ static Vec3 AdvancePlace(float along, float across, const Vec3& lp)
 {
     float ux = g_advHz, uz = -g_advHx;                     // left/right of the march
     float rx = g_advHx, rz = g_advHz;                      // the heading
-    Vec3 t = { lp.x + ux * along + rx * across, lp.y, lp.z + uz * along + rz * across };
-    if (UT_terrainHeight) { __try { t.y = UT_terrainHeight(t.x, t.z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
-    return t;
+    return { lp.x + ux * along + rx * across, lp.y, lp.z + uz * along + rz * across };
 }
 
 static void AdvanceTick(bool force);
 
-static int AdvanceStart(void* leader, const Vec3& to, const bool* able, int n)
+static int AdvanceStart(void* leader, const SurfacePoint& to, const bool* able, int n)
 {
     g_adv = false; g_advN = 0;
     Vec3 lp; if (!PosOf(leader, lp)) return 0;
-    float hx = to.x - lp.x, hz = to.z - lp.z, hl = sqrtf(hx * hx + hz * hz);
+    g_advLeader = RememberCharacter(leader);
+    if (!g_advLeader.valid) return 0;
+    float hx = to.point.x - lp.x, hz = to.point.z - lp.z, hl = sqrtf(hx * hx + hz * hz);
     if (hl < 1e-3f) { hx = 0; hz = -1; } else { hx /= hl; hz /= hl; }
     g_advHx = hx; g_advHz = hz;
     // the column's places: two files, half a spacing left and right of the line
@@ -93,15 +93,17 @@ static int AdvanceStart(void* leader, const Vec3& to, const bool* able, int n)
         void* ch = g_members[i];
         if (!able[i] || ch == leader) continue;
         Vec3 p; if (!PosOf(ch, p)) continue;
+        const CharacterRef ref = RememberCharacter(ch);
+        if (!ref.valid) continue;
         int bs = -1; float bd = 1e30f;
         for (int s = 0; s < total; s++) { if (used[s]) continue; float dx = pw[s].x - p.x, dz = pw[s].z - p.z, d = dx * dx + dz * dz; if (d < bd) { bd = d; bs = s; } }
         if (bs < 0) break;
         used[bs] = true;
-        g_advCh[g_advN] = ch; g_advAlong[g_advN] = pa[bs]; g_advAcross[g_advN] = pc[bs];
+        g_advCh[g_advN] = ref; g_advAlong[g_advN] = pa[bs]; g_advAcross[g_advN] = pc[bs];
         g_advLastOrder[g_advN] = lp; g_advLastOrder[g_advN].x += 1e6f;
         g_advN++;
     }
-    g_advLeader = leader; g_advTo = to; g_advLastLeader = lp; g_advStillSince = 0; g_advTick = 0;
+    g_advTo = to; g_advLastLeader = lp; g_advStillSince = 0; g_advTick = 0;
     g_adv = g_advN > 0;
     AdvanceTick(true);
     // the game's own pace: the selection (leader + followers) becomes one speed group
@@ -119,30 +121,37 @@ static int AdvanceStart(void* leader, const Vec3& to, const bool* able, int n)
 // runs along the march with the tip at the leader; every other shape's drag
 // runs across it, so the front rank faces forward and ranks fill behind.
 static float g_lastMarchHx = 0, g_lastMarchHz = 0; static bool g_haveMarch = false;   // for Retreat.h
-static void AdvanceLayShape(const Vec3& lp)
+static void AdvanceLayShape(void* leader, const SurfacePoint& anchor)
 {
-    void* mem[SQUAD_MAX]; int m = 0; mem[m++] = g_advLeader;
-    for (int i = 0; i < g_advN; i++) if (PtrOk(g_advCh[i]) && !CharBusyWhy(g_advCh[i]) && m < SQUAD_MAX) mem[m++] = g_advCh[i];
+    const Vec3& lp = anchor.point;
+    void* mem[SQUAD_MAX]; int m = 0; mem[m++] = leader;
+    for (int i = 0; i < g_advN && m < SQUAD_MAX; i++)
+        if (void* ch = ResolveCharacter(g_advCh[i]))
+            if (!CharBusyWhy(ch)) mem[m++] = ch;
     float hx = g_advHx, hz = g_advHz, sp = Spacing();
     Vec3 A, B; float L;
-    if (g_set.shape == 3) { L = sp * m * 0.5f; A.x = lp.x - hx * L; A.y = 0; A.z = lp.z - hz * L; B.x = lp.x; B.y = 0; B.z = lp.z; }
+    if (g_set.shape == 3) { L = sp * m * 0.5f; A = { lp.x - hx * L, lp.y, lp.z - hz * L }; B = lp; }
     else
     {
         L = g_set.shape == 1 ? sp * m / 3.14159f : g_set.shape == 2 ? sp * (ceilf(sqrtf((float)m)) - 1) : sp * (m - 1);
         float ux = hz, uz = -hx;
-        A.x = lp.x - ux * L * 0.5f; A.y = 0; A.z = lp.z - uz * L * 0.5f; B.x = lp.x + ux * L * 0.5f; B.y = 0; B.z = lp.z + uz * L * 0.5f;
+        A = { lp.x - ux * L * 0.5f, lp.y, lp.z - uz * L * 0.5f };
+        B = { lp.x + ux * L * 0.5f, lp.y, lp.z + uz * L * 0.5f };
     }
     Vec3 slots[SQUAD_MAX]; int k = Layout(g_set.shape, m, A, B, sp, slots);
     bool used[SQUAD_MAX] = { false }; int placed = 0, held = 0;
+    SurfaceHit projected[SQUAD_MAX];
+    for (int s = 0; s < k; s++) used[s] = !ProjectSlot(anchor, slots[s], projected[s]);
     for (int i = 0; i < m; i++)
     {
         Vec3 p; if (!PosOf(mem[i], p)) continue;
         int bs = -1; float bd = 1e30f;
         for (int s = 0; s < k; s++) { if (used[s]) continue; float dx = slots[s].x - p.x, dz = slots[s].z - p.z, d = dx * dx + dz * dz; if (d < bd) { bd = d; bs = s; } }
         if (bs < 0) break; used[bs] = true;
-        if (UT_terrainHeight) { __try { slots[bs].y = UT_terrainHeight(slots[bs].x, slots[bs].z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
+        const SurfaceHit& hit = projected[bs];
+        if (!CH_playerMoveOrderDefault && (hit.building || !CH_addJob)) continue;
         if (CH_setStandingOrder && g_set.hold) { __try { CH_setStandingOrder(mem[i], STANDING_HOLD, true); held++; } __except (EXCEPTION_EXECUTE_HANDLER) { } }
-        if (GroundOrder(mem[i], &slots[bs])) placed++;
+        if (GroundOrder(mem[i], &hit.surface.point, hit.building)) placed++;
     }
     Log("advance: %s laid at the destination facing the march - %d placed, hold on for %d", SHAPE_NAMES[g_set.shape], placed, held);
 }
@@ -153,38 +162,49 @@ static void AdvanceTick(bool force)
     unsigned long now = GetTickCount();
     if (!force && now - g_advTick < 1000) return;
     g_advTick = now;
-    Vec3 lp; if (!PosOf(g_advLeader, lp)) { AdvanceStop("the leader cannot be read"); return; }
-    const char* lw = CharBusyWhy(g_advLeader);
+    void* leader = ResolveCharacter(g_advLeader);
+    Vec3 lp; if (!PosOf(leader, lp)) { AdvanceStop("the leader cannot be read"); return; }
+    const char* lw = CharBusyWhy(leader);
     if (lw && strcmp(lw, "under attack") != 0) { AdvanceStop("the leader is down"); return; }
-    float hx = g_advTo.x - lp.x, hz = g_advTo.z - lp.z, hl = sqrtf(hx * hx + hz * hz);
-    bool arrived = hl < 6.0f;
+    float hx = g_advTo.point.x - lp.x, hz = g_advTo.point.z - lp.z, hl = sqrtf(hx * hx + hz * hz);
     if (hl > 2.0f) { g_advHx = hx / hl; g_advHz = hz / hl; }
     // the leader standing still for 4 s (blocked, or there) ends it too
-    float mx = lp.x - g_advLastLeader.x, mz = lp.z - g_advLastLeader.z;
-    if (mx * mx + mz * mz < 0.25f) { if (!g_advStillSince) g_advStillSince = now; } else g_advStillSince = 0;
+    const float climb = lp.y - g_advLastLeader.y;
+    if (DistanceXZSquared(lp, g_advLastLeader) + climb * climb < 0.25f) { if (!g_advStillSince) g_advStillSince = now; } else g_advStillSince = 0;
     g_advLastLeader = lp;
-    bool finalPass = arrived || (g_advStillSince && now - g_advStillSince > 4000 && !force);
-    if (finalPass)
+    SurfaceHit support;
+    const bool haveSupport = SurfaceBelow(lp, support);
+    if (haveSupport && ReachedDestination(lp, g_advTo.point) && SameSurface(g_advTo, support.surface))
     {
         g_lastMarchHx = g_advHx; g_lastMarchHz = g_advHz; g_haveMarch = true; g_adv = false;
-        Log("advance: %s", arrived ? "the leader arrived" : "the leader stopped");
-        AdvanceLayShape(lp);
+        Log("advance: the leader arrived");
+        AdvanceLayShape(leader, support.surface);
         return;
     }
+    if (g_advStillSince && now - g_advStillSince > 4000 && !force)
+    {
+        AdvanceStop("the leader stopped before reaching the destination");
+        return;
+    }
+    if (!haveSupport) return;
     float sp = Spacing();
     int sent = 0, inPlace = 0, busy = 0;
     for (int i = 0; i < g_advN; i++)
     {
-        void* ch = g_advCh[i]; if (!PtrOk(ch)) continue;
+        void* ch = ResolveCharacter(g_advCh[i]); if (!ch) continue;
         if (CharBusyWhy(ch)) { busy++; continue; }
         Vec3 t = AdvancePlace(g_advAlong[i], g_advAcross[i], lp);
         Vec3 p; if (!PosOf(ch, p)) continue;
-        float dx = p.x - t.x, dz = p.z - t.z, d = sqrtf(dx * dx + dz * dz);
-        float ox = t.x - g_advLastOrder[i].x, oz = t.z - g_advLastOrder[i].z, moved = sqrtf(ox * ox + oz * oz);
-        if (d <= sp * 0.6f && !finalPass) { inPlace++; continue; }
-        if (finalPass && d <= 1.5f) { inPlace++; continue; }
-        if (force || finalPass || moved > 1.0f) { if (GroundOrder(ch, &t)) { g_advLastOrder[i] = t; sent++; } }
+        const float arrivalRadius = sp * 0.6f;
+        if (DistanceXZSquared(p, t) <= arrivalRadius * arrivalRadius && fabsf(p.y - t.y) <= FloorTolerance) { inPlace++; continue; }
+        if (!force && DistanceXZSquared(t, g_advLastOrder[i]) <= 1.0f &&
+            fabsf(t.y - g_advLastOrder[i].y) <= FloorTolerance) continue;
+        SurfaceHit hit;
+        if (ProjectSlot(support.surface, t, hit) && GroundOrder(ch, &hit.surface.point, hit.building))
+        {
+            g_advLastOrder[i] = hit.surface.point;
+            sent++;
+        }
     }
     if (force) Log("advance: column of %d behind the leader, first orders sent to %d (%d busy)", g_advN, sent, busy);
-    if (finalPass) { Log("advance: %s - final places to %d, %d already there, %d busy", arrived ? "the leader arrived" : "the leader stopped", sent, inPlace, busy); g_adv = false; }
 }

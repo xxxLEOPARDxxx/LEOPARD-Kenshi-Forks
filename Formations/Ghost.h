@@ -1,9 +1,8 @@
-// GHOST OUTLINES - while the drag is held, one small square per slot, on the
-// ground, where each character will stand. Owner (boot 5): "for the new game
-// start it would need the ghost outlines to work, that is a lot of people".
+// GHOST OUTLINES - while the drag is held, one square per valid slot on the
+// chosen surface.
 //
-// Each slot is laid out by Layout() from the live drag, given the terrain's
-// height, moved into Ogre's floating-origin space (world minus the shift the
+// Each slot is laid out by Layout(), projected onto the selected surface,
+// moved into Ogre's floating-origin space (world minus the shift the
 // cast uses), and projected with the game's own cast camera:
 //   clip = Frustum::getProjectionMatrix() * Camera::getViewMatrix(true) * p
 // which is exactly the pair getCameraToViewportRay inverts, so a marker and a
@@ -31,9 +30,29 @@ static W_setPos_t     MG_setPosition = 0;
 static W_setVisible_t MG_setVisible = 0;
 static W_setAlpha_t   MG_setAlpha = 0;
 static W_setColour_t  MG_setColour = 0;
-static void* g_ghost[SQUAD_MAX];
-static int   g_ghostMade = 0;                 // widgets created so far (never destroyed; hidden when unused)
-static int   g_ghostShown = 0;                // how many are visible right now
+struct OverlayWidget { void* widget; int x, y; bool visible; };
+static OverlayWidget g_ghost[SQUAD_MAX] = {};
+static int   g_ghostSpan = 0;
+static int   g_ghostShown = 0;
+static void FlagUnlink(void* widget);
+
+struct OverlayLifetime
+{
+    virtual ~OverlayLifetime() {}
+    virtual void unlink(void* widget)
+    {
+        manager = nullptr;
+        for (int i = 0; i < g_ghostSpan; ++i)
+            if (g_ghost[i].widget == widget) { g_ghost[i] = {}; break; }
+        FlagUnlink(widget);
+    }
+    void* manager = nullptr;
+};
+static OverlayLifetime g_overlayLifetime;
+static GuiGetPtr_t MG_getWidgetManager = nullptr;
+static void (*MG_registerUnlinker)(void*, void*) = nullptr;
+static void (*MG_destroyWidget)(void*, void*) = nullptr;
+static void (*MG_setWidgetProperty)(void*, const EngineString*, const EngineString*) = nullptr;
 static bool  g_ghostDead = false;             // creation faulted or returned null: never again this session
 static const int GHOST_SIZE = 10;
 static const int ALIGN_DEFAULT = 5;           // MyGUI::Align Left|Top; a one-int struct, passed as an int
@@ -47,6 +66,10 @@ static void GhostInit(HMODULE mygui, HMODULE ogre)
     }
     if (mygui)
     {
+        MG_getWidgetManager = (GuiGetPtr_t)GetProcAddress(mygui, "?getInstancePtr@?$Singleton@VWidgetManager@MyGUI@@@MyGUI@@SAPEAVWidgetManager@2@XZ");
+        MG_registerUnlinker = (decltype(MG_registerUnlinker))GetProcAddress(mygui, "?registerUnlinker@WidgetManager@MyGUI@@QEAAXPEAVIUnlinkWidget@2@@Z");
+        MG_destroyWidget = (decltype(MG_destroyWidget))GetProcAddress(mygui, "?destroyWidget@Gui@MyGUI@@QEAAXPEAVWidget@2@@Z");
+        MG_setWidgetProperty = (decltype(MG_setWidgetProperty))GetProcAddress(mygui, "?setProperty@Widget@MyGUI@@QEAAXAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@0@Z");
         MG_getGui = (GuiGetPtr_t)GetProcAddress(mygui, "?getInstancePtr@?$Singleton@VGui@MyGUI@@@MyGUI@@SAPEAVGui@2@XZ");
         MG_guiCreate = (GuiCreate_t)GetProcAddress(mygui, "?createWidgetT@Gui@MyGUI@@QEAAPEAVWidget@2@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@0HHHHUAlign@2@00@Z");
         MG_setPosition = (W_setPos_t)GetProcAddress(mygui, "?setPosition@Widget@MyGUI@@QEAAXHH@Z");
@@ -93,63 +116,146 @@ static bool ProjectToScreen(const float* V, const float* P, const Vec3& world, c
     return true;
 }
 
-static void* GhostMake(int i)
+static bool TrackOverlays()
 {
-    if (g_ghostDead || !MG_getGui || !MG_guiCreate) return 0;
-    EngineString type, skin, layer, name; char nm[16]; sprintf_s(nm, "OK_Ghost%d", i);
-    if (!StrMakeInline(type, "Widget") || !StrMakeInline(skin, "WhiteSkin") || !StrMakeInline(layer, "Back") || !StrMakeInline(name, nm)) { g_ghostDead = true; return 0; }
-    void* w = 0;
+    if (!MG_getWidgetManager || !MG_registerUnlinker || !MG_destroyWidget) return false;
+    void* manager = MG_getWidgetManager();
+    if (!manager) return false;
+    if (manager != g_overlayLifetime.manager)
+    {
+        MG_registerUnlinker(manager, &g_overlayLifetime);
+        g_overlayLifetime.manager = manager;
+    }
+    return true;
+}
+
+static void DiscardOverlay(OverlayWidget& overlay)
+{
+    void* widget = overlay.widget;
+    overlay = {};
+    __try { if (widget) if (void* gui = MG_getGui()) MG_destroyWidget(gui, widget); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ErrorLog("formation: discarding an overlay widget failed"); }
+}
+
+static bool MakeOverlay(OverlayWidget& overlay, const char* name, int width, int height,
+                        const MgColour& colour, float alpha)
+{
+    if (overlay.widget) return true;
+    if (!MG_getGui || !MG_guiCreate || !MG_setWidgetProperty) return false;
+    EngineString type, skin, layer, nm, no, mouse, key;
+    if (!StrMakeInline(type, "Widget") || !StrMakeInline(skin, "WhiteSkin") ||
+        !StrMakeInline(layer, "Back") || !StrMakeInline(nm, name) ||
+        !StrMakeInline(no, "false") || !StrMakeInline(mouse, "NeedMouse") ||
+        !StrMakeInline(key, "NeedKey")) return false;
     __try
     {
-        void* gui = MG_getGui(); if (!PtrOk(gui)) { g_ghostDead = true; return 0; }
-        w = MG_guiCreate(gui, &type, &skin, -100, -100, GHOST_SIZE, GHOST_SIZE, ALIGN_DEFAULT, &layer, &name);
-        if (!w) { g_ghostDead = true; ErrorLog("ghost: createWidgetT returned null - outlines off for this session"); return 0; }
-        MgColour c = { 0.55f, 0.95f, 1.0f, 1.0f };
-        if (MG_setColour) MG_setColour(w, &c);
-        if (MG_setAlpha) MG_setAlpha(w, 0.85f);
-        MG_setVisible(w, false);
+        void* gui = MG_getGui();
+        if (!PtrOk(gui) || !TrackOverlays()) return false;
+        overlay.widget = MG_guiCreate(gui, &type, &skin, -100, -100, width, height, ALIGN_DEFAULT, &layer, &nm);
+        if (!overlay.widget) return false;
+        MG_setWidgetProperty(overlay.widget, &mouse, &no);
+        MG_setWidgetProperty(overlay.widget, &key, &no);
+        if (MG_setColour) MG_setColour(overlay.widget, &colour);
+        if (MG_setAlpha) MG_setAlpha(overlay.widget, alpha);
+        MG_setVisible(overlay.widget, false);
+        overlay.x = overlay.y = -100;
+        return true;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { g_ghostDead = true; ErrorLog("ghost: widget creation faulted - outlines off for this session"); return 0; }
-    return w;
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        DiscardOverlay(overlay);
+        ErrorLog("formation: creating an overlay widget failed");
+        return false;
+    }
 }
+
+static void ShowOverlay(OverlayWidget& overlay, bool visible, int x = 0, int y = 0)
+{
+    if (!overlay.widget) return;
+    if (visible && (overlay.x != x || overlay.y != y))
+    {
+        MG_setPosition(overlay.widget, x, y);
+        overlay.x = x; overlay.y = y;
+    }
+    if (overlay.visible != visible)
+    {
+        MG_setVisible(overlay.widget, visible);
+        overlay.visible = visible;
+    }
+}
+
+static int g_previewCount = 0;
+static bool g_previewCached = false;
+static bool g_previewAborted = false;
+static DWORD g_previewCheckedAt = 0;
+static SurfacePoint g_previewAnchor = {};
+static Vec3 g_previewEnd = {};
+static int g_previewMembers = 0, g_previewShape = 0;
+static float g_previewSpacing = 0;
+static Vec3 g_previewSlots[SQUAD_MAX];
 
 static void GhostHide()
 {
-    for (int i = 0; i < g_ghostMade; i++) if (g_ghost[i]) { __try { MG_setVisible(g_ghost[i], false); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
+    for (int i = 0; i < g_ghostShown; i++)
+        if (g_ghost[i].visible) { __try { ShowOverlay(g_ghost[i], false); } __except (EXCEPTION_EXECUTE_HANDLER) { DiscardOverlay(g_ghost[i]); } }
     g_ghostShown = 0;
+    g_previewCached = false;
 }
 
 // lay the live drag out for the selection and put a marker on every slot
-static void GhostUpdate(int n, const Vec3& A, const Vec3& B)
+static void GhostUpdate(int n, const SurfacePoint& A, const Vec3& B)
 {
     if (g_ghostDead || n <= 0) return;
-    void* cam = MainCamera(); if (!cam) return;
+    void* cam = MainCamera(); if (!cam) { GhostHide(); return; }
     HWND hw = GetForegroundWindow(); RECT rc;
-    if (!hw || !GetClientRect(hw, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
-    Vec3 shift; if (!GhostShift(cam, shift)) return;
+    if (!hw || !GetClientRect(hw, &rc) || rc.right <= 0 || rc.bottom <= 0) { GhostHide(); return; }
+    Vec3 shift; if (!GhostShift(cam, shift)) { GhostHide(); return; }
     float V[16], P[16];
     __try
     {
         const float* pv = CAM_getViewMatrix(cam, true); const float* pp = FR_getProjectionMatrix(cam);
-        if (!CopyGuarded(V, pv, sizeof(V)) || !CopyGuarded(P, pp, sizeof(P))) return;
+        if (!CopyGuarded(V, pv, sizeof(V)) || !CopyGuarded(P, pp, sizeof(P))) { GhostHide(); return; }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
-    Vec3 slots[SQUAD_MAX];
-    int k = Layout(g_set.shape, n > SQUAD_MAX ? SQUAD_MAX : n, A, B, Spacing(), slots);
-    int shown = 0;
-    for (int i = 0; i < k; i++)
+    __except (EXCEPTION_EXECUTE_HANDLER) { GhostHide(); return; }
+    const DWORD now = GetTickCount();
+    if (!g_previewCached || (g_previewAborted && now - g_previewCheckedAt >= 100) || !SameSurface(g_previewAnchor, A) ||
+        DistanceXZSquared(g_previewAnchor.point, A.point) != 0 || g_previewAnchor.point.y != A.point.y ||
+        DistanceXZSquared(g_previewEnd, B) != 0 || g_previewMembers != n ||
+        g_previewShape != g_set.shape || g_previewSpacing != Spacing())
     {
-        if (i >= g_ghostMade) { g_ghost[g_ghostMade] = GhostMake(g_ghostMade); g_ghostMade++; if (g_ghostDead) break; }
-        void* w = g_ghost[i]; if (!w) continue;
-        if (UT_terrainHeight) { __try { slots[i].y = UT_terrainHeight(slots[i].x, slots[i].z); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
-        int sx, sy; bool on = ProjectToScreen(V, P, slots[i], shift, rc.right, rc.bottom, sx, sy);
+        Vec3 slots[SQUAD_MAX];
+        const int count = Layout(g_set.shape, n > SQUAD_MAX ? SQUAD_MAX : n, A.point, B, Spacing(), slots);
+        g_previewCount = 0;
+        g_previewAborted = false;
+        for (int i = 0; i < count; ++i)
+        {
+            SurfaceHit hit;
+            if (ProjectSlot(A, slots[i], hit, &g_previewAborted)) g_previewSlots[g_previewCount++] = hit.surface.point;
+        }
+        g_previewAnchor = A; g_previewEnd = B; g_previewMembers = n;
+        g_previewShape = g_set.shape; g_previewSpacing = Spacing(); g_previewCached = true;
+        g_previewCheckedAt = now;
+    }
+    int displayed = 0;
+    for (int i = 0; i < g_previewCount; i++)
+    {
+        int sx, sy;
+        if (!ProjectToScreen(V, P, g_previewSlots[i], shift, rc.right, rc.bottom, sx, sy)) continue;
+        OverlayWidget& overlay = g_ghost[displayed];
         __try
         {
-            if (on) { MG_setPosition(w, sx - GHOST_SIZE / 2, sy - GHOST_SIZE / 2); MG_setVisible(w, true); shown++; }
-            else MG_setVisible(w, false);
+            if (!overlay.widget)
+            {
+                char name[16]; sprintf_s(name, "OK_Ghost%d", displayed);
+                if (!MakeOverlay(overlay, name, GHOST_SIZE, GHOST_SIZE, {0.55f, 0.95f, 1.0f, 1.0f}, 0.85f)) break;
+                if (displayed >= g_ghostSpan) g_ghostSpan = displayed + 1;
+            }
+            ShowOverlay(overlay, true, sx - GHOST_SIZE / 2, sy - GHOST_SIZE / 2);
+            ++displayed;
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) { g_ghostDead = true; break; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { DiscardOverlay(overlay); g_ghostDead = true; break; }
     }
-    for (int i = k; i < g_ghostMade; i++) if (g_ghost[i]) { __try { MG_setVisible(g_ghost[i], false); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
-    g_ghostShown = shown;
+    for (int i = displayed; i < g_ghostShown; i++)
+        if (g_ghost[i].visible) { __try { ShowOverlay(g_ghost[i], false); } __except (EXCEPTION_EXECUTE_HANDLER) { DiscardOverlay(g_ghost[i]); } }
+    g_ghostShown = displayed;
 }

@@ -1,5 +1,24 @@
 Formations — строй отрядов как в Bannerlord
 
+ОБНОВЛЕНИЕ ПОСТРОЕНИЙ / FORMATION FIXES
+
+Приказы, предпросмотр и завершение марша используют выбранный этаж.
+Точки за краем перекрытия пропускаются. Если лидер остановился до цели,
+плагин не выдаёт новый приказ построиться там, где он застрял.
+Военный и караванный строй во вкладке ИИ соответствуют своим подписям.
+Назначения в MCM и существующие Formations.save сохраняют совместимость.
+
+Orders, previews and the final march formation use the selected floor.
+Slots beyond the floor edge are skipped. A stalled leader no longer
+triggers a formation at the point where they got stuck. Military and
+Caravan in the AI tab use their matching layouts. MCM choices and existing
+Formations.save files stay compatible.
+
+Floor sampling during a drag is limited to 20 Hz. A stationary preview
+reuses its slot heights and only updates changed widgets. March and rescue
+state use native character handles and reset with the world. The native
+save-path cleanup is enabled only on a verified game binary.
+
 Требуется RE_Kenshi.
 
 ВЕРСИЯ 2 / VERSION 2
